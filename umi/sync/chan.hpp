@@ -2,10 +2,12 @@
 
 #include <mutex>
 #include <queue>
+#include <utility>
 
 #include <umi/runtime/co.hpp>
 #include <umi/runtime/co_handle.hpp>
 #include <umi/runtime/scheduler.hpp>
+#include <umi/sync/internal/circular_buffer.hpp>
 
 namespace umi {
 
@@ -155,9 +157,9 @@ public:
         : state_ptr(other.GetLowestLayer())
     {}
 
-    umi::CoExpect<T, ChanError> TryRead() {}
+    CoExpect<T, ChanError> TryRead() {}
 
-    umi::CoExpect<T, ChanError> Read() {}
+    CoExpect<T, ChanError> Read() {}
 
     void Close() {
         state_ptr->CloseAndWakeUpAll();
@@ -176,7 +178,33 @@ class Chan<T, Mode::kWrite> {
 public:
     using ChanStatePtr = internal::ChanStatePtr<T>;
 public:
-    // TODO: finish
+
+    Chan(Chan<T, Mode::kReadWrite> other)
+        : state_ptr(other.GetLowestLayer())
+    {}
+
+    Chan(const Chan<T, Mode::kWrite>& other)
+        : state_ptr(other.GetLowestLayer())
+    {}
+
+    CoExpect<void, ChanError> TryWrite(T&& result) {
+        co_return Ok();
+    }
+
+    template<typename... Args>
+    CoExpect<void, ChanError> TryWrite(std::in_place_t, Args&&... args) {
+        co_return Ok();
+    }
+
+    CoExpect<void, ChanError> Write(T&& result) {
+        co_return Ok();
+    }
+
+    template<typename... Args>
+    CoExpect<void, ChanError> Write(std::in_place_t, Args&&... args) {
+        co_return Ok();
+    }
+
     [[nodiscard]] ChanStatePtr GetLowestLayer() const {
         return state_ptr;
     }
@@ -185,11 +213,47 @@ private:
     mutable ChanStatePtr state_ptr;
 };
 
+inline constexpr struct BufferedType {} Buffered;
+inline constexpr struct UnbufferedType {} Unbuffered;
+
 template<typename T>
 class Chan<T, Mode::kReadWrite> {
 public:
     using ChanStatePtr = internal::ChanStatePtr<T>;
 public:
+
+    explicit Chan(BufferedType, std::size_t size)
+    {
+        // TODO: buffered way
+    }
+
+    explicit Chan(UnbufferedType)
+    {
+        // TODO: unbuffered way
+    }
+
+    CoExpect<void, ChanError> TryWrite(T&& result) {
+        co_return Ok();
+    }
+
+    template<typename... Args>
+    CoExpect<void, ChanError> TryWrite(std::in_place_t, Args&&... args) {
+        co_return Ok();
+    }
+
+    CoExpect<void, ChanError> Write(T&& result) {
+        co_return Ok();
+    }
+
+    template<typename... Args>
+    CoExpect<void, ChanError> Write(std::in_place_t, Args&&... args) {
+        co_return Ok();
+    }
+
+    CoExpect<T, ChanError> TryRead() {}
+
+    CoExpect<T, ChanError> Read() {}
+
     // TODO: finish
     [[nodiscard]] ChanStatePtr GetLowestLayer() const {
         return state_ptr;

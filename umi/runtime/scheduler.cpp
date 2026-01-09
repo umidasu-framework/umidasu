@@ -226,7 +226,7 @@ bool Scheduler::HasRemainingWork() {
 
     } while (!std::ranges::equal(lhs, rhs));
 
-    return std::ranges::any_of(lhs, [](bool val) { return val; });
+    return std::ranges::any_of(lhs, [](bool is_working) { return is_working; });
 }
 
 CoHandle ThisCoroHandle() {

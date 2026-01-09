@@ -1,6 +1,7 @@
 umi_cpp_library(
   NAME sync
   HDRS
+    "internal/circular_buffer.hpp"
     "chan.hpp"
     "launch.hpp"
     "wait_group.hpp"
@@ -14,10 +15,20 @@ umi_cpp_library(
 umi_cpp_test(
   NAME sync_test
   SRCS
-    "chan_tests.cpp"
     "wait_group_tests.cpp"
+    "internal/circular_buffer_tests.cpp"
   DEPS
     GTest::gmock
     GTest::gtest_main
     umi::sync
+)
+
+umi_cpp_test(
+  NAME chan_tests
+  SRCS
+    "chan_tests.cpp"
+  DEPS
+    umi::sync
+    GTest::gtest
+    GTest::gmock
 )

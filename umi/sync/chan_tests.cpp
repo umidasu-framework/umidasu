@@ -1,32 +1,63 @@
-#if  0
 #include <gtest/gtest.h>
-#include <core/ax/sync/chan.hpp>
-#include <core/ax/co.hpp>
-#include "core/ax/launch.hpp"
-#include "core/ax/sync/wait_group.hpp"
+#include <umi/sync/wait_group.hpp>
+#include <umi/runtime/scheduler.hpp>
+#include <umi/sync/launch.hpp>
+#include <umi/sync/chan.hpp>
 
-auto Read() -> ax::CoExpect<void, ax::ChanError> {
-    if (true) {
-        co_return ax::Ok();
-    }
-    co_return ax::Failure(ax::ChanError::kChannelFull);
-}
+class GlobalEnv : public ::testing::Environment {
+public:
+    void SetUp() override {}
 
-ax::Co<void> AsyncCommunicationTest() {
-    ax::WaitGroup wg;
-    wg.Add(2);
+public:
+    umi::Scheduler sched;
+};
 
-    if (auto res = co_await Read(); res.Failed()) {
-        ax::ChanError err = res.Failure();
-        co_return;
+GlobalEnv* global_env = nullptr;
+
+using CoAssert = umi::Co<testing::AssertionResult>;
+
+
+umi::Co<void> Producer(umi::WaitGroup& wg, umi::WChan<int> out_chan) {
+    umi::Defer _([&wg]{wg.Done();});
+
+    if (auto status = co_await out_chan.Write(213); status.Failed()) {
+    } else {
     }
 
     co_return;
 }
 
-TEST(Chan, Construction) {
-    ax::Scheduler sched{1};
-    ax::threadlock::SyncLaunch(sched, AsyncCommunicationTest());
+umi::Co<void> Consumer(umi::WaitGroup& wg, umi::RChan<int> in_chan) {
+    umi::Defer _([&wg]{wg.Done();});
+
+    if (auto status  = co_await in_chan.Read(); status.Failed()) {
+    } else {
+        int res = std::move(status).Value();
+    }
+
+    co_return;
 }
 
-#endif
+CoAssert BasicChanUsageTest() {
+    umi::RWChan<int> chan(umi::Buffered, 11);
+
+    umi::WaitGroup wg;
+    co_await umi::SyncLaunch(wg, {Producer(wg, chan), Consumer(wg, chan)});
+
+    co_return testing::AssertionSuccess();
+}
+
+TEST(ChanTests, BasicUsage) {
+    ASSERT_FALSE(global_env == nullptr) << "Global environment is not configured";
+    ASSERT_TRUE(umi::threadlock::SyncLaunch(global_env->sched, BasicChanUsageTest()));
+}
+
+int main(int argc, char** argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    global_env = new GlobalEnv;
+    ::testing::AddGlobalTestEnvironment(global_env);
+    return RUN_ALL_TESTS();
+}
+
+
+

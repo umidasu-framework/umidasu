@@ -29,7 +29,7 @@ umi_cpp_library(
 umi_cpp_test(
   NAME runtime_internals_test
   SRCS
-    "internal/barrier_test.cpp"
+    "internal/barrier_tests.cpp"
   DEPS
     umi::runtime_internals
     GTest::gmock

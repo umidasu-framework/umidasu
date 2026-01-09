@@ -32,6 +32,13 @@ inline void Go(WaitGroup& wg, std::initializer_list<Co<void>> coros) {
     Go(coros);
 }
 
+inline WaitGroup::WaitGroupAwaiter
+SyncLaunch(WaitGroup& wg, std::initializer_list<Co<void>> coros) {
+    wg.Add(coros.size());
+    Go(coros);
+    return wg.Wait();
+}
+
 namespace threadlock {
 
 template<typename T>
