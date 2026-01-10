@@ -1,7 +1,6 @@
 #pragma once
 
-#include <cstdint>
-#include <memory>
+#include <type_traits>
 #include <umi/concepts/non_void.hpp>
 #include <umi/safety/expect.hpp>
 
@@ -13,40 +12,79 @@ enum class CircularBufferError {
 };
 
 template<NonVoid T>
-class CircularBuffer final {
+class CBStorage {
 public:
 
-    explicit CircularBuffer(std::size_t n)
-        : buffer(reinterpret_cast<std::byte*>(std::aligned_alloc(alignof(T), sizeof(T) * n)))
-        , capacity(n)
+    // TODO: small_buffer optimization
+    explicit CBStorage(std::size_t cap)
+        : buffer_ptr(new std::byte[cap * sizeof(T)])
         , rd(0)
         , wt(0)
+        , size(0)
+        , capacity(cap)
     {}
 
-    Expect<void, CircularBufferError> Push(T&& data) {
-        return Ok();
+    CBStorage(const CBStorage&) = delete;
+    CBStorage& operator=(const CBStorage&) = delete;
+    CBStorage(CBStorage&&) = delete;
+    CBStorage& operator=(CBStorage&&) = delete;
+
+    [[nodiscard]] bool Full() const noexcept {
+        return size == capacity;
     }
 
-    Expect<T, CircularBufferError> Pop() {
-
-    }
-
-    [[nodiscard]] bool Empty() const noexcept{
+    [[nodiscard]] bool Empty() const noexcept {
         return size == 0;
     }
 
-    ~CircularBuffer() {
+    template<typename... Args>
+    Expect<void, CircularBufferError> Emplace(Args&&... args) {
+        if (Full()) [[unlikely]] {
+            return Failure(CircularBufferError::kBufferFull);
+        }
 
+        std::byte* slot_ptr = SlotPtr(wt);
+        ::new(slot_ptr) T(std::forward<Args>(args)...);
+
+        wt = (wt + 1) % capacity;
+        size+=1;
+
+        return Ok();
+    }
+
+    Expect<T, CircularBufferError> Read() noexcept {
+        if (Empty()) [[unlikely]] {
+            return Failure(CircularBufferError::kBufferEmpty);
+        }
+
+        alignas(T) std::byte result[sizeof(T)];
+        std::byte* slot_ptr = SlotPtr(rd);
+        std::copy(slot_ptr, slot_ptr + sizeof(result), result);
+
+        rd = (rd + 1) % capacity;
+        size-=1;
+
+        return Ok(std::move(*reinterpret_cast<T*>(result)));
+    }
+
+    ~CBStorage() {
+
+        if constexpr (!std::is_trivially_destructible_v<T>) {
+            while (!Empty()) {
+                std::ignore = Read();
+            }
+        }
+
+        delete[] buffer_ptr;
     }
 
 private:
-
-    T* Get(std::size_t i) {
-        return reinterpret_cast<T*>(buffer.get()) + i;
+    std::byte* SlotPtr(std::size_t i) {
+        return buffer_ptr + i * sizeof(T);
     }
 
 private:
-    std::unique_ptr<std::byte[]> buffer;
+    std::byte* buffer_ptr;
     std::size_t rd, wt;
     std::size_t size;
     std::size_t capacity;

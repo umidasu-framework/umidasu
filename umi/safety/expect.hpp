@@ -319,8 +319,16 @@ public:
         }
     }
 
+    constexpr bool operator==(const Failure<Err>& fail) const {
+        return is_error && fail.Value() == error;
+    }
+
+     constexpr bool operator==(const Success<T>& ok) const {
+        return !is_error && ok.Value() == value;
+     }
 private:
 
+    // TODO: Change to byte storage
     union {
         T value;
         Err error;
@@ -387,6 +395,15 @@ public:
         return Succeed();
     }
 
+    constexpr bool operator==(const Failure<Err>& fail) const {
+        return is_error && fail.Value() == error;
+    }
+
+    template<NonVoid T>
+    consteval bool operator==(const Success<T>& other) const noexcept {
+        return false;
+    }
+
 private:
     Err error;
     bool is_error;
@@ -406,5 +423,6 @@ template<NonVoid T, typename... Args>
 inline Success<std::remove_reference_t<T>> Ok(std::in_place_t, Args&&... args) {
     return Success<std::remove_reference_t<T>>(std::forward<Args>(args)...);
 }
+
 
 } // namespace umi
