@@ -145,10 +145,6 @@ public:
     using ChanStatePtr = internal::ChanStatePtr<T>;
 public:
 
-    Chan(Chan<T, Mode::kWrite> other)
-        : state_ptr(other.GetLowestLayer())
-    {}
-
     Chan(Chan<T, Mode::kReadWrite> other)
         : state_ptr(other.GetLowestLayer())
     {}
