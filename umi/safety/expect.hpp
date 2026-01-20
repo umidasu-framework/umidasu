@@ -163,7 +163,7 @@ public:
 
 private:
 
-    void Terminate() {
+    [[noreturn]] void Terminate() {
         std::cerr << termination.stream.str();
         std::terminate();
     }
