@@ -11,7 +11,6 @@ list(APPEND UMI_COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR})
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(UmiHelpers)
 
-
 option(UMI_BUILD_TESTS "If ON UMI will build all of umi's own tests" ON)
 option(UMI_BUILD_BENCH "If ON UMI will build all of umi's own benchmarks" ON)
 

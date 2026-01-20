@@ -5,15 +5,32 @@
 #include <sstream>
 #include <iostream>
 #include <umi/concepts/non_void.hpp>
+#include <umi/safety/ownership.hpp>
 
 namespace umi {
+
+namespace internal {
+
+template<typename T>
+struct IsOwnership : std::false_type {};
+
+template<NonVoid T, NonVoid Err>
+struct IsOwnership<Ownership<T, Err>> : std::true_type {
+    using value_type = T;
+    using reason_type = Err;
+};
+
+template<typename T>
+inline constexpr bool IsOwnershipV = IsOwnership<T>::value;
+
+} // namespace internal
 
 template<NonVoid Err>
 class [[nodiscard]] Failure {
 public:
 
     explicit constexpr Failure(Err&& err)
-        : value(std::move(err))
+        : value(ownership::Pass(err))
     {}
 
     explicit constexpr Failure(const Err& err)
@@ -34,11 +51,11 @@ public:
     }
 
     [[nodiscard]] constexpr Err&& Value() && {
-        return std::move(value);
+        return ownership::Pass(value);
     }
 
     [[nodiscard]] constexpr const Err&& Value() const&& {
-        return std::move(value);
+        return ownership::Pass(value);
     }
 
 private:
@@ -54,7 +71,7 @@ public:
     {}
 
     explicit constexpr Success(T&& v)
-        : value(std::move(v))
+        : value(ownership::Pass(v))
     {}
 
     template<typename... Args>
@@ -71,11 +88,11 @@ public:
     }
 
     [[nodiscard]] constexpr T&& Value() && {
-        return std::move(value);
+        return ownership::Pass(value);
     }
 
     [[nodiscard]] constexpr const T&& Value() const&& {
-        return std::move(value);
+        return ownership::Pass(value);
     }
 
 private:
@@ -106,14 +123,14 @@ public:
         if (!condition_satisfied) {
             new(&termination) TerminationInfo {
                 .stream = std::stringstream{},
-                .error = std::move(error)
+                .error = ownership::Pass(error)
             };
         }
     }
 
     explicit CrashMessageBuilder(FromSuccessType _, T&& result)
         : condition_satisfied(true)
-        , data(std::move(result))
+        , data(ownership::Pass(result))
     {}
 
     template<typename U>
@@ -177,7 +194,7 @@ public:
         if (!condition_satisfied) {
             new(&termination) TerminationInfo {
                 .stream = std::stringstream{},
-                .error = std::move(error)
+                .error = ownership::Pass(error)
             };
         }
     }
@@ -237,33 +254,37 @@ public:
     {}
 
     constexpr Expect(Failure<Err>&& err)
-        : error(std::move(err).Value())
-        , is_error(true)
-    {}
+        : is_error(true)
+    {
+        std::construct_at(&error, ownership::Invade(err).Value());
+    }
 
     constexpr Expect(Success<T>&& v)
-        : value(std::move(v).Value())
-        , is_error(false)
-    {}
+        : is_error(false)
+    {
+        std::construct_at(&value, ownership::Invade(v).Value());
+    }
 
     template<typename... Args>
     constexpr Expect(FromFailureType _, Args&&... args)
-        : error(std::forward<Args>(args)...)
-        , is_error(true)
-    {}
+        : is_error(true)
+    {
+        std::construct_at(&error, std::forward<Args>(args)...);
+    }
 
     template<typename... Args>
     constexpr Expect(FromSuccessType _, Args&&... args)
-        : value(std::forward<Args>(args)...)
-        , is_error(false)
-    {}
+        : is_error(false)
+    {
+        std::construct_at(&value, std::forward<Args>(args)...);
+    }
 
     // TODO: printf syntax support
     [[maybe_unused]] CrashMessageBuilder<T, Err> OrCrashProgram() && {
         if (is_error) {
-            return CrashMessageBuilder<T, Err>(OpFailed, std::move(error));
+            return CrashMessageBuilder<T, Err>(OpFailed, ownership::Pass(error));
         } else {
-            return CrashMessageBuilder<T, Err>(OpSuccess, std::move(value));
+            return CrashMessageBuilder<T, Err>(OpSuccess, ownership::Pass(value));
         }
     }
 
@@ -284,11 +305,11 @@ public:
     }
 
     constexpr T&& Value() && {
-        return std::move(value);
+        return ownership::Pass(value);
     }
 
     constexpr const T&& Value() const&& {
-        return std::move(value);
+        return ownership::Pass(value);
     }
 
     constexpr Err& Error() & {
@@ -300,11 +321,11 @@ public:
     }
 
     constexpr Err&& Error() && {
-        return std::move(error);
+        return ownership::Pass(error);
     }
 
     constexpr const Err&& Error() const&& {
-        return std::move(error);
+        return ownership::Pass(error);
     }
 
     constexpr operator bool() const {
@@ -323,12 +344,18 @@ public:
         return is_error && fail.Value() == error;
     }
 
-     constexpr bool operator==(const Success<T>& ok) const {
+    constexpr bool operator==(const Success<T>& ok) const {
         return !is_error && ok.Value() == value;
-     }
+    }
+
+    template<typename E = Err>
+    requires internal::IsOwnershipV<E>
+    [[nodiscard]] E&& Recover() && {
+        return ownership::Pass(error);
+    }
+
 private:
 
-    // TODO: Change to byte storage
     union {
         T value;
         Err error;
@@ -346,9 +373,10 @@ public:
     {}
 
     constexpr Expect(Failure<Err>&& err)
-        : error(std::move(err).Value())
+        : error(ownership::Invade(err).Value())
         , is_error(true)
-    {}
+    {
+    }
 
     constexpr Expect(Success<void>&& v)
         : is_error(false)
@@ -362,7 +390,7 @@ public:
 
     [[maybe_unused]] CrashMessageBuilder<void, Err> OrCrashProgram() && {
         if (is_error) {
-            return CrashMessageBuilder<void, Err>(OpFailed, std::move(error));
+            return CrashMessageBuilder<void, Err>(OpFailed, ownership::Pass(error));
         }
         return CrashMessageBuilder<void, Err>(OpSuccess);
     }
@@ -384,11 +412,11 @@ public:
     }
 
     constexpr Err&& GetFailure() && {
-        return std::move(error);
+        return ownership::Pass(error);
     }
 
     constexpr const Err&& GetFailure() const&& {
-        return std::move(error);
+        return ownership::Pass(error);
     }
 
     constexpr operator bool() const {
@@ -404,11 +432,21 @@ public:
         return false;
     }
 
+    template<typename E = Err>
+    requires internal::IsOwnershipV<E>
+    [[nodiscard]] E&& Recover() && {
+        return ownership::Pass(error);
+    }
+
 private:
     Err error;
     bool is_error;
 };
 
+template<NonVoid T, NonVoid U>
+inline Failure<Ownership<T, U>> OwnershipWithFailure(T&& data, U&& reason) {
+    return Failure(Ownership<T, U>(std::forward<T>(data), std::forward<U>(reason)));
+}
 
 template<NonVoid T>
 inline Success<std::remove_reference_t<T>> Ok(T&& val) {
@@ -423,6 +461,5 @@ template<NonVoid T, typename... Args>
 inline Success<std::remove_reference_t<T>> Ok(std::in_place_t, Args&&... args) {
     return Success<std::remove_reference_t<T>>(std::forward<Args>(args)...);
 }
-
 
 } // namespace umi
