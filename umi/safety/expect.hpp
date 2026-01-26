@@ -279,7 +279,6 @@ public:
         std::construct_at(&value, std::forward<Args>(args)...);
     }
 
-    // TODO: printf syntax support
     [[maybe_unused]] CrashMessageBuilder<T, Err> OrCrashProgram() && {
         if (is_error) {
             return CrashMessageBuilder<T, Err>(OpFailed, ownership::Pass(error));
@@ -312,19 +311,19 @@ public:
         return ownership::Pass(value);
     }
 
-    constexpr Err& Error() & {
+    constexpr Err& GetFailure() & {
         return error;
     }
 
-    constexpr const Err& Error() const& {
+    constexpr const Err& GetFailure() const& {
         return error;
     }
 
-    constexpr Err&& Error() && {
+    constexpr Err&& GetFailure() && {
         return ownership::Pass(error);
     }
 
-    constexpr const Err&& Error() const&& {
+    constexpr const Err&& GetFailure() const&& {
         return ownership::Pass(error);
     }
 

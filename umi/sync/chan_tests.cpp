@@ -17,7 +17,7 @@ GlobalEnv* global_env = nullptr;
 using CoAssert = umi::Co<testing::AssertionResult>;
 
 
-umi::Co<void> Producer(umi::WaitGroup& wg, umi::WChan<int> out_chan) {
+umi::Co<void> Producer(umi::WaitGroup& wg, umi::RWChan<int> out_chan) {
     umi::Defer _([&wg]{wg.Done();});
 
     if (auto status = co_await out_chan.Write(213); status.Failed()) {
@@ -27,12 +27,12 @@ umi::Co<void> Producer(umi::WaitGroup& wg, umi::WChan<int> out_chan) {
     co_return;
 }
 
-umi::Co<void> Consumer(umi::WaitGroup& wg, umi::RChan<int> in_chan) {
+umi::Co<void> Consumer(umi::WaitGroup& wg, umi::RWChan<int> in_chan) {
     umi::Defer _([&wg]{wg.Done();});
 
     if (auto status  = co_await in_chan.Read(); status.Failed()) {
     } else {
-        int res = std::move(status).Value();
+        int res = umi::ownership::Invade(status).Value();
     }
 
     co_return;
@@ -40,10 +40,8 @@ umi::Co<void> Consumer(umi::WaitGroup& wg, umi::RChan<int> in_chan) {
 
 CoAssert BasicChanUsageTest() {
     umi::RWChan<int> chan(umi::Buffered, 11);
-
     umi::WaitGroup wg;
     co_await umi::SyncLaunch(wg, {Producer(wg, chan), Consumer(wg, chan)});
-
     co_return testing::AssertionSuccess();
 }
 

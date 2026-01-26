@@ -15,7 +15,6 @@ template<NonVoid T>
 class CBStorage {
 public:
 
-    // TODO: small_buffer optimization
     explicit CBStorage(std::size_t cap)
         : buffer_ptr(new std::byte[cap * sizeof(T)])
         , rd(0)
@@ -45,6 +44,21 @@ public:
 
         std::byte* slot_ptr = SlotPtr(wt);
         ::new(slot_ptr) T(std::forward<Args>(args)...);
+
+        wt = (wt + 1) % capacity;
+        size+=1;
+
+        return Ok();
+    }
+
+
+    Expect<void, Ownership<T, CircularBufferError>> TryWrite(T&& data) {
+        if (Full()) [[unlikely]] {
+            return OwnershipWithFailure(ownership::Pass(data), CircularBufferError::kBufferFull);
+        }
+
+        std::byte* slot_ptr = SlotPtr(wt);
+        ::new(slot_ptr) T(umi::ownership::Pass(data));
 
         wt = (wt + 1) % capacity;
         size+=1;
