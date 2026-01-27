@@ -27,7 +27,7 @@ umi::Co<void> Producer(umi::WaitGroup& wg, int iterations, umi::WChan<int> out_c
         std::ignore = co_await out_chan.Write(umi::ownership::Pass(i));
     }
 
-    std::this_thread::sleep_for(std::chrono::microseconds(100));
+    std::this_thread::sleep_for(std::chrono::microseconds(300));
     co_return;
 }
 
@@ -80,6 +80,8 @@ TEST(ChanTests, BasicUsage) {
     ASSERT_FALSE(global_env == nullptr) << "Global environment is not configured";
     ASSERT_TRUE(umi::threadlock::SyncLaunch(global_env->sched, BasicChanUsageTest()));
 }
+
+
 
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);

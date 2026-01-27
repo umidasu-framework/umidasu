@@ -201,10 +201,10 @@ inline ChanStatePtr<T> AllocateChanState(Args&&... args) {
 
 } // namespace internal
 
-template<typename T, Mode mode = Mode::kReadWrite>
+template<NonVoid T, Mode mode = Mode::kReadWrite>
 class Chan;
 
-template<typename T>
+template<NonVoid T>
 class Chan<T, Mode::kRead> final {
 public:
     using ChanStatePtr = internal::ChanStatePtr<T>;
@@ -248,7 +248,7 @@ private:
     mutable ChanStatePtr state_ptr;
 };
 
-template<typename T>
+template<NonVoid T>
 class Chan<T, Mode::kWrite> final {
 public:
     using ChanStatePtr = internal::ChanStatePtr<T>;
@@ -261,7 +261,6 @@ public:
     Chan(const Chan<T, Mode::kWrite>& other)
         : state_ptr(other.GetLowestLayer())
     {}
-
     CoExpect<void, Ownership<T, ChanError>> Write(T&& result) {
 
         while (true) {
