@@ -1,7 +1,5 @@
 #pragma once
 
-#include "umi/safety/expect.hpp"
-#include "umi/safety/ownership.hpp"
 #include <mutex>
 #include <queue>
 #include <utility>
@@ -9,8 +7,13 @@
 #include <umi/runtime/co.hpp>
 #include <umi/runtime/co_handle.hpp>
 #include <umi/runtime/scheduler.hpp>
-#include <umi/sync/internal/circular_buffer.hpp>
 #include <umi/runtime/internal/mpmc_queue.hpp>
+
+#include <umi/safety/expect.hpp>
+#include <umi/safety/ownership.hpp>
+#include <umi/safety/defer.hpp>
+
+#include <umi/sync/internal/circular_buffer.hpp>
 
 namespace umi {
 
@@ -85,11 +88,30 @@ public:
         }
 
         if (auto op = data.TryWrite(ownership::Pass(v)); op.Succeed()) {
+            umi::Defer _{[this] {WakeUpReader();}};
             return Ok();
         } else {
             Ownership<T, CircularBufferError> own = ownership::Invade(op).GetFailure();
             return OwnershipWithFailure(ownership::Invade(own).Value(), ChanError::kChannelFull);
         }
+    }
+
+    void WakeUpReader() {
+        if (parked_readers.empty()) {
+            return;
+        }
+        CoHandle top = parked_readers.front();
+        parked_readers.pop();
+        umi::GetScheduler().Post(top);
+    }
+
+    void WakeUpWriter() {
+        if (parked_writers.empty()) {
+            return;
+        }
+        CoHandle top = parked_writers.front();
+        parked_writers.pop();
+        umi::GetScheduler().Post(top);
     }
 
     Expect<T, ChanError> TryRead() {
@@ -104,6 +126,7 @@ public:
         }
 
         if (auto op = data.Read(); op.Succeed()) {
+            umi::Defer _{[this] {WakeUpWriter();}};
             return Ok(ownership::Invade(op).Value());
         }
 
@@ -162,6 +185,7 @@ public:
 public:
     std::mutex mutex; // TODO: use spinlock (probably)
     internal::CBStorage<T> data;
+    // TODO: lock-free
     std::queue<CoHandle> parked_readers;
     std::queue<CoHandle> parked_writers;
     std::atomic<bool> is_closed;
@@ -181,7 +205,7 @@ template<typename T, Mode mode = Mode::kReadWrite>
 class Chan;
 
 template<typename T>
-class Chan<T, Mode::kRead> {
+class Chan<T, Mode::kRead> final {
 public:
     using ChanStatePtr = internal::ChanStatePtr<T>;
 public:
@@ -194,9 +218,23 @@ public:
         : state_ptr(other.GetLowestLayer())
     {}
 
-    CoExpect<T, ChanError> TryRead() {}
+    CoExpect<T, ChanError> Read() {
+        while (true) {
+            auto res = state_ptr->TryRead();
+            if (res.Succeed()) {
+                co_return Ok(ownership::Invade(res).Value());
+            }
 
-    CoExpect<T, ChanError> Read() {}
+            if (res.GetFailure() == ChanError::kChannelClosed) {
+                co_return Failure(res.GetFailure());
+            }
+
+            auto await_status = co_await state_ptr->ParkReader();
+            if (await_status.Failed() && await_status.GetFailure() == ChanError::kChannelClosed) {
+                co_return Failure(await_status.GetFailure());
+            }
+        }
+    }
 
     void Close() {
         state_ptr->CloseAndWakeUpAll();
@@ -211,7 +249,7 @@ private:
 };
 
 template<typename T>
-class Chan<T, Mode::kWrite> {
+class Chan<T, Mode::kWrite> final {
 public:
     using ChanStatePtr = internal::ChanStatePtr<T>;
 public:
@@ -224,22 +262,38 @@ public:
         : state_ptr(other.GetLowestLayer())
     {}
 
-    CoExpect<void, ChanError> TryWrite(T&& result) {
+    CoExpect<void, Ownership<T, ChanError>> Write(T&& result) {
+
+        while (true) {
+            auto res = state_ptr->TryWrite(ownership::Pass(result));
+            if (res.Succeed()) {
+                co_return Ok();
+            }
+
+            auto own = umi::ownership::Invade(res).Recover();
+            result = umi::ownership::Invade(own).Value();
+
+            if (own.Reason() == ChanError::kChannelClosed) {
+                co_return OwnershipWithFailure(ownership::Pass(result), ownership::Invade(own).Reason());
+            }
+
+            auto sleep_res = co_await state_ptr->ParkWriter();
+            if (sleep_res.Failed() && sleep_res.GetFailure() == ChanError::kChannelClosed) {
+                co_return OwnershipWithFailure(ownership::Pass(result), ChanError::kChannelClosed);
+            }
+        }
+
         co_return Ok();
     }
 
     template<typename... Args>
-    CoExpect<void, ChanError> TryWrite(std::in_place_t, Args&&... args) {
-        co_return Ok();
+    CoExpect<void, Ownership<T, ChanError>> Write(std::in_place_t, Args&&... args) {
+        T element{std::forward<Args>(args)...};
+        co_return Write(ownership::Pass(element));
     }
 
-    CoExpect<void, ChanError> Write(T&& result) {
-        co_return Ok();
-    }
-
-    template<typename... Args>
-    CoExpect<void, ChanError> Write(std::in_place_t, Args&&... args) {
-        co_return Ok();
+    void Close() {
+        state_ptr->CloseAndWakeUpAll();
     }
 
     [[nodiscard]] ChanStatePtr GetLowestLayer() const {
@@ -254,7 +308,7 @@ inline constexpr struct BufferedType {} Buffered;
 inline constexpr struct UnbufferedType {} Unbuffered;
 
 template<typename T>
-class Chan<T, Mode::kReadWrite> {
+class Chan<T, Mode::kReadWrite> final {
 public:
     using ChanStatePtr = internal::ChanStatePtr<T>;
 public:
@@ -319,10 +373,14 @@ public:
         }
     }
 
-    // TODO: finish
     [[nodiscard]] ChanStatePtr GetLowestLayer() const {
         return state_ptr;
     }
+
+    void Close() {
+        state_ptr->CloseAndWakeUpAll();
+    }
+
 private:
     mutable ChanStatePtr state_ptr;
 };

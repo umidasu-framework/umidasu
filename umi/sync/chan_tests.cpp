@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <thread>
 #include <umi/sync/wait_group.hpp>
 #include <umi/runtime/scheduler.hpp>
 #include <umi/sync/launch.hpp>
@@ -16,32 +17,62 @@ GlobalEnv* global_env = nullptr;
 
 using CoAssert = umi::Co<testing::AssertionResult>;
 
+umi::Co<void> Producer(umi::WaitGroup& wg, int iterations, umi::WChan<int> out_chan) {
+    umi::Defer _([&]{
+        out_chan.Close();
+        wg.Done();
+    });
 
-umi::Co<void> Producer(umi::WaitGroup& wg, umi::RWChan<int> out_chan) {
-    umi::Defer _([&wg]{wg.Done();});
-
-    if (auto status = co_await out_chan.Write(213); status.Failed()) {
-    } else {
+    for (int i = 0; i <= iterations; i++) {
+        std::ignore = co_await out_chan.Write(umi::ownership::Pass(i));
     }
 
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
     co_return;
 }
 
-umi::Co<void> Consumer(umi::WaitGroup& wg, umi::RWChan<int> in_chan) {
+umi::Co<void> Consumer(umi::WaitGroup& wg, umi::RChan<int> in_chan, int& accumulated) {
     umi::Defer _([&wg]{wg.Done();});
 
-    if (auto status  = co_await in_chan.Read(); status.Failed()) {
-    } else {
-        int res = umi::ownership::Invade(status).Value();
+    int sum = 0;
+
+    while (auto data = co_await in_chan.Read()) {
+        if (data.Failed() && data.GetFailure() == umi::ChanError::kChannelClosed) {
+            break;
+        }
+
+        sum += data.Value();
     }
+
+    accumulated = sum;
 
     co_return;
 }
 
 CoAssert BasicChanUsageTest() {
+    static constexpr std::size_t kMaxIterations = 100;
+
+    int dummy_sum = 0;
+    for (int i = 0; i <= kMaxIterations; i++) {
+        dummy_sum += i;
+    }
+
     umi::RWChan<int> chan(umi::Buffered, 11);
     umi::WaitGroup wg;
-    co_await umi::SyncLaunch(wg, {Producer(wg, chan), Consumer(wg, chan)});
+
+    int accumulated = 0;
+    co_await umi::SyncLaunch(wg, {
+        Producer(wg, kMaxIterations, chan),
+        Consumer(wg, chan, accumulated),
+    });
+
+    if (accumulated != dummy_sum) {
+        auto report = testing::AssertionFailure() << "Sum without threading: " << dummy_sum << "\n"
+                                                  << "Accumulated in consumer: " << accumulated << "\n"
+                                                  << "Must be equal!";
+        co_return umi::ownership::Pass(report);
+    }
+
     co_return testing::AssertionSuccess();
 }
 
