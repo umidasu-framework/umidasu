@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <type_traits>
 #include <utility>
 #include <sstream>
@@ -265,6 +266,30 @@ public:
         std::construct_at(&value, ownership::Invade(v).Value());
     }
 
+
+    constexpr Expect(Expect&& other) noexcept
+        : is_error(other.is_error)
+    {
+        if (is_error) {
+            std::construct_at(&error, ownership::Pass(other).GetFailure());
+        } else {
+            std::construct_at(&value, ownership::Pass(other).Value());
+        }
+    }
+
+    constexpr Expect& operator=(Expect&& other) noexcept {
+        if (this != &other) {
+            this->~Expect();
+            is_error = other.is_error;
+            if (is_error) {
+                std::construct_at(&error, ownership::Pass(other).GetFailure());
+            } else {
+                std::construct_at(&value, ownership::Pass(other).Value());
+            }
+        }
+        return *this;
+    }
+
     template<typename... Args>
     constexpr Expect(FromFailureType _, Args&&... args)
         : is_error(true)
@@ -372,9 +397,9 @@ public:
     {}
 
     constexpr Expect(Failure<Err>&& err)
-        : error(ownership::Invade(err).Value())
-        , is_error(true)
+        : is_error(true)
     {
+        std::construct_at(&error, ownership::Invade(err).Value());
     }
 
     constexpr Expect(Success<void>&& v)
@@ -383,9 +408,31 @@ public:
 
     template<typename... Args>
     constexpr Expect(FromFailureType _, Args&&... args)
-        : error(std::forward<Args>(args)...)
-        , is_error(true)
-    {}
+        : is_error(true)
+    {
+        std::construct_at(&error, std::forward<Args>(args)...);
+    }
+
+    constexpr Expect(Expect&& other) noexcept
+        : is_error(other.is_error)
+    {
+        if (is_error) {
+            std::construct_at(&error, std::move(other.error));
+        }
+    }
+
+    constexpr Expect& operator=(Expect&& other) noexcept {
+        if (this != &other) {
+            if (is_error) {
+                error.~Err();
+            }
+            is_error = other.is_error;
+            if (is_error) {
+                std::construct_at(&error, std::move(other.error));
+            }
+        }
+        return *this;
+    }
 
     [[maybe_unused]] CrashMessageBuilder<void, Err> OrCrashProgram() && {
         if (is_error) {
@@ -438,7 +485,9 @@ public:
     }
 
 private:
-    Err error;
+    union {
+        Err error;
+    };
     bool is_error;
 };
 

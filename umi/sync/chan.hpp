@@ -34,7 +34,7 @@ class ChanState final {
 public:
 
     explicit ChanState(std::uint32_t capacity)
-        : capacity(capacity ? capacity : 1)
+        : data(capacity)
         , is_closed(false)
     {}
 
@@ -42,7 +42,7 @@ public:
     ChanState& operator=(ChanState&) = delete;
 
     bool UnsafeFull() const noexcept {
-        return capacity <= data.size();
+        return data.Full();
     }
 
     bool UnsafeEmpty() const noexcept {
@@ -57,32 +57,38 @@ public:
         std::unique_lock _(mutex);
         is_closed.store(true, std::memory_order::release);
         umi::Scheduler& sched = umi::GetScheduler();
+
+        CoHandle top = {};
         while (!parked_readers.empty()) {
-            CoHandle top = parked_readers.pop();
+            top = parked_readers.front();
             sched.Post(top);
+            parked_readers.pop();
         }
+
+        top = {};
         while (!parked_writers.empty()) {
-            CoHandle top = parked_writers.pop();
+            top = parked_writers.front();
             sched.Post(top);
+            parked_writers.pop();
         }
     }
 
-    Expect<void, Ownership<T, ChanError>> TryWrite(T&& data) {
+    Expect<void, Ownership<T, ChanError>> TryWrite(T&& v) {
         if (IsClosed()) {
-            return OwnershipWithFailure(ownership::Pass(data), ChanError::kChannelClosed);
+            return OwnershipWithFailure(ownership::Pass(v), ChanError::kChannelClosed);
         }
 
         std::unique_lock _(mutex);
 
         if (IsClosed()) {
-            return OwnershipWithFailure(ownership::Pass(data), ChanError::kChannelClosed);
+            return OwnershipWithFailure(ownership::Pass(v), ChanError::kChannelClosed);
         }
 
-        if (auto op = data.TryWrite(ownership::Pass(data)); op.Succeed()) {
+        if (auto op = data.TryWrite(ownership::Pass(v)); op.Succeed()) {
             return Ok();
         } else {
-            Ownership<T, CircularBufferError> own = ownership::Invade(op).Failure();
-            return OwnershipWithFailure(ownership::Invade(own).Data(), ChanError::kChannelFull);        
+            Ownership<T, CircularBufferError> own = ownership::Invade(op).GetFailure();
+            return OwnershipWithFailure(ownership::Invade(own).Value(), ChanError::kChannelFull);
         }
     }
 
@@ -100,7 +106,7 @@ public:
         if (auto op = data.Read(); op.Succeed()) {
             return Ok(ownership::Invade(op).Value());
         }
-        
+
         return Failure(ChanError::kChannelEmpty);
     }
 
@@ -111,6 +117,21 @@ public:
         }
 
         void await_suspend(CoHandle caller) {
+            // TODO: use lock-free
+            if (parent->is_closed.load(std::memory_order::acquire)) {
+                Scheduler& sched = umi::GetScheduler();
+                sched.Post(caller);
+                return;
+            }
+
+            std::unique_lock _(parent->mutex);
+
+            if (parent->is_closed.load(std::memory_order::acquire)) {
+                Scheduler& sched = umi::GetScheduler();
+                sched.Post(caller);
+                return;
+            }
+
             if (!reader) {
                 parent->parked_writers.push(caller);
             } else {
@@ -119,7 +140,7 @@ public:
         }
 
         Expect<void, ChanError> await_resume() {
-            if (parent->is_closed) {
+            if (parent->is_closed.load(std::memory_order::acquire)) {
                 return Failure(ChanError::kChannelClosed);
             }
             return Ok();
@@ -141,14 +162,18 @@ public:
 public:
     std::mutex mutex; // TODO: use spinlock (probably)
     internal::CBStorage<T> data;
-    internal::MPMCQueue<CoHandle> parked_readers;
-    internal::MPMCQueue<CoHandle> parked_writers;
-    std::uint32_t capacity;
+    std::queue<CoHandle> parked_readers;
+    std::queue<CoHandle> parked_writers;
     std::atomic<bool> is_closed;
 };
 
 template<typename T>
 using ChanStatePtr = std::shared_ptr<ChanState<T>>;
+
+template<typename T, typename... Args>
+inline ChanStatePtr<T> AllocateChanState(Args&&... args) {
+    return std::make_shared<ChanState<T>>(std::forward<Args>(args)...);
+}
 
 } // namespace internal
 
@@ -235,7 +260,7 @@ public:
 public:
 
     explicit Chan(BufferedType, std::size_t capacity)
-        : state_ptr(std::make_shared<internal::ChanState>(capacity))
+        : state_ptr(std::make_shared<internal::ChanState<T>>(capacity))
     {
         // TODO: buffered way
     }
@@ -255,16 +280,15 @@ public:
             }
 
             auto own = umi::ownership::Invade(res).Recover();
-            result = umi::ownership::Invade(own).Data();
+            result = umi::ownership::Invade(own).Value();
 
             if (own.Reason() == ChanError::kChannelClosed) {
                 co_return OwnershipWithFailure(ownership::Pass(result), ownership::Invade(own).Reason());
             }
 
-            res = co_await state_ptr->ParkWriter();
-
-            if (own.Reason() == ChanError::kChannelClosed) {
-                co_return OwnershipWithFailure(ownership::Pass(result), own.Reason());
+            auto sleep_res = co_await state_ptr->ParkWriter();
+            if (sleep_res.Failed() && sleep_res.GetFailure() == ChanError::kChannelClosed) {
+                co_return OwnershipWithFailure(ownership::Pass(result), ChanError::kChannelClosed);
             }
         }
 
