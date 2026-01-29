@@ -183,7 +183,7 @@ public:
     }
 
 public:
-    std::mutex mutex; // TODO: use spinlock (probably)
+    std::mutex mutex;
     internal::CBStorage<T> data;
     // TODO: lock-free
     std::queue<CoHandle> parked_readers;

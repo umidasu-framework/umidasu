@@ -1,3 +1,4 @@
+#include "umi/sync/select.hpp"
 #include <gtest/gtest.h>
 #include <thread>
 #include <umi/sync/wait_group.hpp>
@@ -73,6 +74,10 @@ CoAssert BasicChanUsageTest() {
         co_return umi::ownership::Pass(report);
     }
 
+    umi::SelectionResult selected = co_await umi::Select({
+        umi::CaseRead<int>(chan),
+        umi::CaseWrite<int>(chan, 21),
+    });
     co_return testing::AssertionSuccess();
 }
 
@@ -80,7 +85,6 @@ TEST(ChanTests, BasicUsage) {
     ASSERT_FALSE(global_env == nullptr) << "Global environment is not configured";
     ASSERT_TRUE(umi::threadlock::SyncLaunch(global_env->sched, BasicChanUsageTest()));
 }
-
 
 
 int main(int argc, char** argv) {
