@@ -261,6 +261,7 @@ public:
     Chan(const Chan<T, Mode::kWrite>& other)
         : state_ptr(other.GetLowestLayer())
     {}
+
     CoExpect<void, Ownership<T, ChanError>> Write(T&& result) {
 
         while (true) {
