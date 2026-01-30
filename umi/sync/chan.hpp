@@ -182,6 +182,14 @@ public:
         return ParkingAwaiter{.parent = this, .reader=true};
     }
 
+    void Lock() {
+        mutex.lock();
+    }
+
+    void Unlock() {
+        mutex.unlock();
+    }
+
 public:
     std::mutex mutex;
     internal::CBStorage<T> data;
