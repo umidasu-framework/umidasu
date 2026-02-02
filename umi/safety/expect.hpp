@@ -26,8 +26,7 @@ inline constexpr bool IsOwnershipV = IsOwnership<T>::value;
 
 } // namespace internal
 
-template<NonVoid Err>
-class [[nodiscard]] Failure {
+template<NonVoid Err> class [[nodiscard]] Failure {
 public:
 
     explicit constexpr Failure(Err&& err)
@@ -246,7 +245,7 @@ private:
 };
 
 template<typename T, typename Err>
-class [[nodiscard]] Expect final {
+class [[nodiscard("Expected value ignored, consider implementing some checks")]] Expect final {
 public:
 
     constexpr Expect()
@@ -304,6 +303,17 @@ public:
         std::construct_at(&value, std::forward<Args>(args)...);
     }
 
+    ~Expect() {
+        if (is_error) {
+            error.~Err();
+        } else {
+            value.~T();
+        }
+    }
+
+    ~Expect() requires (std::is_trivially_destructible_v<T> &&
+                        std::is_trivially_destructible_v<Err>) = default;
+
     [[maybe_unused]] CrashMessageBuilder<T, Err> OrCrashProgram() && {
         if (is_error) {
             return CrashMessageBuilder<T, Err>(OpFailed, ownership::Pass(error));
@@ -356,14 +366,6 @@ public:
         return Succeed();
     }
 
-    ~Expect() {
-        if (is_error) {
-            error.~Err();
-        } else {
-            value.~T();
-        }
-    }
-
     constexpr bool operator==(const Failure<Err>& fail) const {
         return is_error && fail.Value() == error;
     }
@@ -378,6 +380,14 @@ public:
         return ownership::Pass(error);
     }
 
+    [[nodiscard]] Failure<Err> PropagateFailure() && {
+        return Failure(ownership::Pass(error));
+    }
+
+    [[nodiscard]] Success<T> PropagateValue() && {
+        return Success<T>(ownership::Pass(value));
+    }
+
 private:
 
     union {
@@ -389,7 +399,7 @@ private:
 };
 
 template<typename Err>
-class [[nodiscard]] Expect<void, Err> final {
+class [[nodiscard("Expected value ignored, consider implementing some checks")]] Expect<void, Err> final {
 public:
 
     constexpr Expect()
@@ -478,6 +488,14 @@ public:
         return false;
     }
 
+    [[nodiscard]] Failure<Err> PropagateFailure() && {
+        return Failure(ownership::Pass(error));
+    }
+
+    [[nodiscard]] Success<void> PropageteValue() && {
+        return Success<void>();
+    }
+
     template<typename E = Err>
     requires internal::IsOwnershipV<E>
     [[nodiscard]] E&& Recover() && {
@@ -508,6 +526,19 @@ inline Success<void> Ok() {
 template<NonVoid T, typename... Args>
 inline Success<std::remove_reference_t<T>> Ok(std::in_place_t, Args&&... args) {
     return Success<std::remove_reference_t<T>>(std::forward<Args>(args)...);
+}
+
+template<NonVoid T, NonVoid U>
+inline Failure<U> RecoverAndPropagateReason(Expect<void, Ownership<T, U>>& src, T& dst) {
+    Ownership<T, U> own = ownership::Invade(src).GetFailure();
+    dst = ownership::Invade(own).Value();
+    return Failure<U>(ownership::Invade(own).Reason());
+}
+
+template<NonVoid T, NonVoid U>
+inline Failure<U> RecoverAndPropagateReason(Ownership<T, U>&& src, T& dst) {
+    dst = ownership::Invade(src).Value();
+    return Failure<U>(ownership::Invade(src).Reason());
 }
 
 } // namespace umi

@@ -45,7 +45,6 @@ TEST(UmiExpect, Termination) {
     EXPECT_DEATH(VoidOrError(false).OrCrashProgram() << 46546733, "46546733");
 }
 
-
 struct Struct {} structure;
 
 umi::Expect<Struct*, ErrorSet> Func() {

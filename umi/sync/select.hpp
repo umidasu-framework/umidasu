@@ -10,6 +10,8 @@
 #include <umi/sync/chan.hpp>
 #include <umi/sync/internal/fast_rand.hpp>
 
+#include <umi/safety/expect.hpp>
+
 namespace umi {
 
 struct [[nodiscard]] SelectionResult {
@@ -44,6 +46,23 @@ public:
         chan->Unlock();
     }
 
+    Expect<void, ChanError> Try() {
+        Expect<T, ChanError> val = chan->TryRead();
+        if (val.Failed()) {
+            return ownership::Invade(val).PropagateFailure();
+        }
+
+        T* construct_location = nullptr;
+        if (read_local) {
+            construct_location = local;
+        } else {
+            construct_location = remote;
+        }
+
+        std::construct_at(construct_location, ownership::Pass(val).Value());
+        return Ok();
+    }
+
 public:
     ChanStatePtr<T> chan;
     union {
@@ -72,9 +91,20 @@ public:
         chan->Unlock();
     }
 
-    WriteOp&& OrRecoverTo(T& recover_ref) {
-        recover_dst = &recover_ref;
-        return *this;
+    // Should be used only while initiating Selection
+    // WriteOp&& OrRecoverTo(T& recover_ref) && {
+    //     recover_dst = &recover_ref;
+    //     return *this;
+    // }
+
+    Expect<void, ChanError> Try() {
+        Expect<void, Ownership<T, ChanError>> res = chan->TryWrite(ownership::Pass(data));
+
+        if (res.Failed()) {
+            return RecoverAndPropagateReason(res, data);
+        }
+
+        return Ok();
     }
 
 public:
@@ -89,6 +119,7 @@ class SelectAwaiter final {
 public:
     using OpIndexType = std::uint16_t;
     static constexpr std::size_t kOpCount = sizeof...(ChanCalls);
+    static constexpr OpIndexType kNotClosed = -1;
 
     static_assert(kOpCount != 0, "You implemented deadlock");
     static_assert(kOpCount <= std::numeric_limits<OpIndexType>::max(), "Too many select cases");
@@ -102,22 +133,67 @@ public:
 
     bool await_ready() { return false; }
 
-    void await_suspend(CoHandle caller) noexcept {
+    bool await_suspend(CoHandle caller) noexcept {
+        bool need_parking = true;
+
         for (OpIndexType i : lock_order) {
             ApplyAt(i, [](auto& op){ op.LockChanMutex(); });
         }
 
+        // RAII - unlocking
+        umi::Defer unlock_all{
+            [this](){
+                for (OpIndexType i : lock_order) {
+                    ApplyAt(i, [](auto& op) { op.UnlockChanMutex(); });
+                }
+            }
+        };
+
 
         for (OpIndexType i : poll_order) {
-            ApplyAt(i, [](auto& op){ return op.Try(); });
+            ApplyAt(i, [this, i] (auto& op) mutable {
+                if (chan_closed != kNotClosed || selected) {
+                    return;
+                }
+                Expect<void, ChanError> err = op.Try();
+                if (err.Succeed()) {
+                    selected = true;
+                    return;
+                }
+
+                if (err.GetFailure() == ChanError::kChannelClosed) {
+                    chan_closed = i;
+                }
+            });
         }
 
-        for (OpIndexType i : lock_order) {
-            ApplyAt(i, [](auto& op) { op.UnlockChanMutex(); });
+        if (chan_closed != kNotClosed) {
+            return !need_parking;
+        }
+
+
+        // TODO: PARKING
+        for (OpIndexType i : poll_order) {
+            ApplyAt(i, [this] (auto& op) {
+
+            });
         }
     }
 
     SelectionResult await_resume() {
+        for (OpIndexType i : lock_order) {
+            ApplyAt(i, [](auto& op){ op.LockChanMutex(); });
+        }
+
+        // RAII - unlocking
+        umi::Defer unlock_all{
+            [this](){
+                for (OpIndexType i : lock_order) {
+                    ApplyAt(i, [](auto& op) { op.UnlockChanMutex(); });
+                }
+            }
+        };
+
         // TODO: channels cleanup
         return {};
     }
@@ -160,7 +236,7 @@ private:
     // Ugly asf
     // Constructs jump table to dispatch tuple indexes in runtime
     template<typename R, typename Fn, std::size_t... Is>
-    R Dispatch(std::size_t idx, Fn&& fn, std::index_sequence<Is...>) {
+    [[nodiscard]] R Dispatch(std::size_t idx, Fn&& fn, std::index_sequence<Is...>) {
         using Trampoline = R (*)(SelectAwaiter*, Fn&&);
         static constexpr Trampoline table[] = {
             [](SelectAwaiter* self, Fn&& f) -> R {
@@ -178,6 +254,8 @@ private:
     std::tuple<ChanCalls...> cases;
     std::array<OpIndexType, kOpCount> lock_order;
     std::array<OpIndexType, kOpCount> poll_order;
+    OpIndexType chan_closed = -1;
+    bool selected = false;
 };
 
 } // namespace internal
@@ -199,7 +277,7 @@ inline internal::ReadOp<std::decay_t<T>> CaseRead(RChan<T> rchan) {
 
 template<typename T>
 inline internal::ReadOp<std::decay_t<T>> CaseRead(RWChan<T> wchan) {
-    return internal::WriteOp<std::decay_t<T>>{wchan.GetLowestLayer()};
+    return internal::ReadOp<std::decay_t<T>>{wchan.GetLowestLayer()};
 }
 
 template<internal::ChanOp... ChanCalls>
