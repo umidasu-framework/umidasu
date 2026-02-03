@@ -170,6 +170,7 @@ public:
         }
 
     public:
+        // TODO: WaitSlot logic
         ChanState<T>* parent;
         bool reader;
     };

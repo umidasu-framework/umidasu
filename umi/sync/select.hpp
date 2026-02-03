@@ -1,5 +1,6 @@
 #pragma once
 
+#include "umi/sync/internal/wait_slots.hpp"
 #include <cstdint>
 #include <limits>
 #include <tuple>
@@ -134,7 +135,7 @@ public:
     bool await_ready() { return false; }
 
     bool await_suspend(CoHandle caller) noexcept {
-        bool need_parking = true;
+        constexpr bool need_parking = true;
 
         for (OpIndexType i : lock_order) {
             ApplyAt(i, [](auto& op){ op.LockChanMutex(); });
@@ -172,6 +173,11 @@ public:
         }
 
 
+        for (internal::WaitSlot& ws : wait_pool) {
+            ws.caller = caller;
+            ws.select_winner = &winner;
+        }
+
         // TODO: PARKING
         for (OpIndexType i : poll_order) {
             ApplyAt(i, [this] (auto& op) {
@@ -180,7 +186,7 @@ public:
         }
     }
 
-    SelectionResult await_resume() {
+    [[nodiscard]] SelectionResult await_resume() {
         for (OpIndexType i : lock_order) {
             ApplyAt(i, [](auto& op){ op.LockChanMutex(); });
         }
@@ -254,7 +260,9 @@ private:
     std::tuple<ChanCalls...> cases;
     std::array<OpIndexType, kOpCount> lock_order;
     std::array<OpIndexType, kOpCount> poll_order;
+    std::array<internal::WaitSlot, kOpCount> wait_pool;
     OpIndexType chan_closed = -1;
+    std::atomic<ssize_t> winner = -1;
     bool selected = false;
 };
 

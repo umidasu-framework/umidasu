@@ -2,6 +2,7 @@ umi_cpp_library(
   NAME sync
   HDRS
     "internal/circular_buffer.hpp"
+    "internal/wait_slots.hpp"
     "chan.hpp"
     "launch.hpp"
     "wait_group.hpp"
