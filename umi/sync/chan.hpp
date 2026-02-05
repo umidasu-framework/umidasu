@@ -1,7 +1,6 @@
 #pragma once
 
 #include <mutex>
-#include <queue>
 #include <utility>
 
 #include <umi/runtime/co.hpp>
@@ -13,6 +12,7 @@
 #include <umi/safety/ownership.hpp>
 #include <umi/safety/defer.hpp>
 
+#include <umi/sync/internal/wait_slots.hpp>
 #include <umi/sync/internal/circular_buffer.hpp>
 
 namespace umi {
@@ -59,20 +59,13 @@ public:
     void CloseAndWakeUpAll() {
         std::unique_lock _(mutex);
         is_closed.store(true, std::memory_order::release);
-        umi::Scheduler& sched = umi::GetScheduler();
 
-        CoHandle top = {};
-        while (!parked_readers.empty()) {
-            top = parked_readers.front();
-            sched.Post(top);
-            parked_readers.pop();
+        while (!internal::Empty(&parked_readers)) {
+            WakeUpReader();
         }
 
-        top = {};
-        while (!parked_writers.empty()) {
-            top = parked_writers.front();
-            sched.Post(top);
-            parked_writers.pop();
+        while (!internal::Empty(&parked_writers)) {
+            WakeUpWriter();
         }
     }
 
@@ -97,21 +90,51 @@ public:
     }
 
     void WakeUpReader() {
-        if (parked_readers.empty()) {
+        if (internal::Empty(&parked_readers)) {
             return;
         }
-        CoHandle top = parked_readers.front();
-        parked_readers.pop();
-        umi::GetScheduler().Post(top);
+
+        WaitSlot* curr = parked_readers.sentinel_front;
+        while (curr != nullptr) {
+            if (curr->select_winner) {
+                // is waiting select, we should notify it as winner or ignore
+                // it should be already woke up
+                ssize_t winner = curr->select_winner->load(std::memory_order::acquire);
+                if (winner == -1) {
+                    // Winner case
+                    curr->select_winner->store(curr->curr_index, std::memory_order::release);
+                } else {
+                    // Looser case
+                    curr = curr->next;
+                    continue;
+                }
+            }
+            GetScheduler().Post(curr->caller);
+        }
     }
 
     void WakeUpWriter() {
-        if (parked_writers.empty()) {
+        if (internal::Empty(&parked_writers)) {
             return;
         }
-        CoHandle top = parked_writers.front();
-        parked_writers.pop();
-        umi::GetScheduler().Post(top);
+
+        WaitSlot* curr = parked_writers.sentinel_front;
+        while (curr != nullptr) {
+            if (curr->select_winner) {
+                // is waiting select, we should notify it as winner or ignore
+                // it should be already woke up
+                ssize_t winner = curr->select_winner->load(std::memory_order::acquire);
+                if (winner == -1) {
+                    // Winner case
+                    curr->select_winner->store(curr->curr_index, std::memory_order::release);
+                } else {
+                    // Looser case
+                    curr = curr->next;
+                    continue;
+                }
+            }
+            GetScheduler().Post(curr->caller);
+        }
     }
 
     Expect<T, ChanError> TryRead() {
@@ -139,30 +162,36 @@ public:
             return false;
         }
 
-        void await_suspend(CoHandle caller) {
-            // TODO: use lock-free
+        // TODO: discover lock-free improvements
+        bool await_suspend(CoHandle caller) noexcept {
+            constexpr bool need_parking = true;
             if (parent->is_closed.load(std::memory_order::acquire)) {
-                Scheduler& sched = umi::GetScheduler();
-                sched.Post(caller);
-                return;
+                return !need_parking;
             }
 
             std::unique_lock _(parent->mutex);
 
             if (parent->is_closed.load(std::memory_order::acquire)) {
-                Scheduler& sched = umi::GetScheduler();
-                sched.Post(caller);
-                return;
+                return !need_parking;
             }
 
+            waiter.caller = caller;
+            waiter.select_winner = nullptr;
+
             if (!reader) {
-                parent->parked_writers.push(caller);
+                internal::PushBack(&(parent->parked_writers), &waiter);
             } else {
-                parent->parked_readers.push(caller);
+                internal::PushBack(&(parent->parked_readers), &waiter);
             }
+
+            return need_parking;
         }
 
         Expect<void, ChanError> await_resume() {
+            std::unique_lock _(parent->mutex);
+            WaitQueue* src = reader? &parent->parked_readers : &parent->parked_writers;
+            internal::Unlink(src, &waiter);
+
             if (parent->is_closed.load(std::memory_order::acquire)) {
                 return Failure(ChanError::kChannelClosed);
             }
@@ -170,8 +199,8 @@ public:
         }
 
     public:
-        // TODO: WaitSlot logic
         ChanState<T>* parent;
+        internal::WaitSlot waiter;
         bool reader;
     };
 
@@ -194,9 +223,8 @@ public:
 public:
     std::mutex mutex;
     internal::CBStorage<T> data;
-    // TODO: lock-free
-    std::queue<CoHandle> parked_readers;
-    std::queue<CoHandle> parked_writers;
+    internal::WaitQueue parked_readers;
+    internal::WaitQueue parked_writers;
     std::atomic<bool> is_closed;
 };
 

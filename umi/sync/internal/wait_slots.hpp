@@ -13,6 +13,7 @@ struct WaitSlot {
     WSlotPtr prev;
     CoHandle caller;
     std::atomic<ssize_t>* select_winner = nullptr;
+    ssize_t curr_index = -1;
 };
 
 struct WaitQueue {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "umi/sync/internal/wait_slots.hpp"
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <tuple>
@@ -15,7 +16,24 @@
 
 namespace umi {
 
-struct [[nodiscard]] SelectionResult {
+struct [[nodiscard("missed selection result")]] SelectionResult {
+public:
+
+    explicit SelectionResult(ssize_t winner)
+        : winner_index(winner)
+    {}
+
+    operator std::size_t() {
+        return winner_index;
+    }
+
+    bool OpDone() {
+        return true;
+    }
+
+
+private:
+    ssize_t winner_index;
 
 };
 
@@ -26,13 +44,11 @@ concept ChanOp = requires (T op) {
     { op.ChanAddress() } -> std::same_as<std::uintptr_t>;
     { op.LockChanMutex() } -> std::same_as<void>;
     { op.UnlockChanMutex() } -> std::same_as<void>;
-    { T::kIsReadOp } -> std::convertible_to<bool>;
+    { op.IsReadOp() } -> std::same_as<bool>;
 };
 
 template<typename T>
 struct ReadOp final {
-public:
-    static constexpr bool kIsReadOp = true;
 public:
 
     inline std::uintptr_t ChanAddress() const noexcept {
@@ -64,6 +80,9 @@ public:
         return Ok();
     }
 
+    bool IsReadOp() const noexcept {
+        return true;
+    }
 public:
     ChanStatePtr<T> chan;
     union {
@@ -108,6 +127,10 @@ public:
         return Ok();
     }
 
+    bool IsReadOp() const noexcept {
+        return false;
+    }
+
 public:
     ChanStatePtr<T> chan;
     T data;
@@ -122,7 +145,7 @@ public:
     static constexpr std::size_t kOpCount = sizeof...(ChanCalls);
     static constexpr OpIndexType kNotClosed = -1;
 
-    static_assert(kOpCount != 0, "You implemented deadlock");
+    static_assert(kOpCount != 0, "You implemented deadlock, please consider another options");
     static_assert(kOpCount <= std::numeric_limits<OpIndexType>::max(), "Too many select cases");
 public:
 
@@ -131,20 +154,21 @@ public:
                         std::forward<ChanCalls>(ops)...)
     {}
 
-
+    // Must be false because we need to call await_suspend, just a stub
     bool await_ready() { return false; }
 
     bool await_suspend(CoHandle caller) noexcept {
         constexpr bool need_parking = true;
 
-        for (OpIndexType i : lock_order) {
+        // Traverse through all unique chans using lock order and lock their mutexes
+        for (OpIndexType i = 0; i < last_index_to_lock; i++) {
             ApplyAt(i, [](auto& op){ op.LockChanMutex(); });
         }
 
-        // RAII - unlocking
+        // RAII - unlocking mutexes of all unique channels provided in select
         umi::Defer unlock_all{
             [this](){
-                for (OpIndexType i : lock_order) {
+                for (OpIndexType i = last_index_to_lock; i != -1; i--) {
                     ApplyAt(i, [](auto& op) { op.UnlockChanMutex(); });
                 }
             }
@@ -173,35 +197,55 @@ public:
         }
 
 
-        for (internal::WaitSlot& ws : wait_pool) {
-            ws.caller = caller;
-            ws.select_winner = &winner;
+        for (ssize_t i = 0; i < wait_pool.size(); i++) {
+            wait_pool[i].caller = caller;
+            wait_pool[i].select_winner = &winner;
+            wait_pool[i].curr_index = i;
         }
 
-        // TODO: PARKING
         for (OpIndexType i : poll_order) {
-            ApplyAt(i, [this] (auto& op) {
+            ApplyAt(i, [this, i] (auto& op) {
+                WaitQueue* park_to = nullptr;
+                if (op.IsReadOp()) {
+                    park_to = &op.chan->parked_readers;
+                } else {
+                    park_to = &op.chan->parked_writers;
+                }
 
+                internal::PushBack(park_to, &wait_pool[i]);
             });
         }
+
+        return need_parking;
     }
 
     [[nodiscard]] SelectionResult await_resume() {
-        for (OpIndexType i : lock_order) {
+        for (OpIndexType i = 0; i < last_index_to_lock; i++) {
             ApplyAt(i, [](auto& op){ op.LockChanMutex(); });
         }
 
         // RAII - unlocking
         umi::Defer unlock_all{
             [this](){
-                for (OpIndexType i : lock_order) {
+                for (OpIndexType i = last_index_to_lock; i != -1; i--) {
                     ApplyAt(i, [](auto& op) { op.UnlockChanMutex(); });
                 }
             }
         };
 
-        // TODO: channels cleanup
-        return {};
+//         umi::SelectionResult winner;
+//         ApplyAt(winner.load(std::memory_order::acquire), [this] (auto& op) {
+//             Expect<void, ChanError> res = op.Try();
+//             if (res.Succeed()) {
+//                 return;
+//             }
+//             if (res.GetFailure() == ChanError::kChannelClosed) {
+//                 return;
+//             } else {
+//                 /// ???? what to do there ????
+//             }
+//         });
+//         return {};
     }
 
 private:
@@ -221,13 +265,26 @@ private:
             };
         }, cases);
 
-        auto cmp = [&chan_addresses](std::uint16_t a, std::uint16_t b) {
+        auto address_less = [&chan_addresses](std::uint16_t a, std::uint16_t b) {
             return chan_addresses[a] < chan_addresses[b];
         };
 
+        auto address_eq = [&chan_addresses](std::uint16_t a, std::uint16_t b) {
+            return chan_addresses[a] == chan_addresses[b];
+        };
+
         // Construct lock order
-        std::make_heap(lock_order.begin(), lock_order.end(), cmp);
-        std::sort_heap(lock_order.begin(), lock_order.end(), cmp);
+        // To prevent potential deadlocks all threads that operates on multiple
+        // channels using umi::Select must have the same lock-order.
+        std::make_heap(lock_order.begin(), lock_order.end(), address_less);
+        std::sort_heap(lock_order.begin(), lock_order.end(), address_less);
+
+        // Prevent deadlock by locking only unique adresses:
+        // User may use RWChan for reading and writing in the same `Select` statement,
+        // so same address may be used twice, it is dangerous because in ChanState operates
+        // with non-recursive mutexes. Repeated lock will cause deadlock
+        auto it = std::unique(lock_order.begin(), lock_order.end(), address_eq);
+        last_index_to_lock = it.base() - lock_order.begin();
 
         // Construct poll order
         internal::FastRand rand_gen;
@@ -261,8 +318,9 @@ private:
     std::array<OpIndexType, kOpCount> lock_order;
     std::array<OpIndexType, kOpCount> poll_order;
     std::array<internal::WaitSlot, kOpCount> wait_pool;
-    OpIndexType chan_closed = -1;
     std::atomic<ssize_t> winner = -1;
+    OpIndexType last_index_to_lock = -1;
+    OpIndexType chan_closed = -1;
     bool selected = false;
 };
 
@@ -289,9 +347,15 @@ inline internal::ReadOp<std::decay_t<T>> CaseRead(RWChan<T> wchan) {
 }
 
 template<internal::ChanOp... ChanCalls>
-inline internal::SelectAwaiter<ChanCalls...> Select(ChanCalls&&... c) {
-    static_assert(sizeof...(ChanCalls) > 0, "deadlock occured");
-    return internal::SelectAwaiter<std::decay_t<ChanCalls>...>(std::forward<ChanCalls>(c)...);
+inline Co<SelectionResult> Select(ChanCalls&&... c) {
+    static_assert(sizeof...(ChanCalls) > 0, "You implemented deadlock, please consider another options");
+    internal::SelectAwaiter<std::decay_t<ChanCalls>...> selection_awaiter(std::forward<ChanCalls>(c)...);
+
+
+    while(true) {
+        SelctionResult res = co_await selection_awaiter;
+        co_return res;
+    }
 }
 
 } // namespace umi

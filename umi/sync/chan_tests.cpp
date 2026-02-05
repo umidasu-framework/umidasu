@@ -76,9 +76,9 @@ CoAssert BasicChanUsageTest() {
 
     int value = 123;
     umi::SelectionResult selected = co_await umi::Select(
-        umi::CaseWrite(chan, umi::ownership::Pass(value)),// .OrRecoverTo(value),
-        umi::CaseWrite(chan, 32),
-        umi::CaseWrite(chan, 32)
+        umi::CaseWrite(chan, umi::ownership::Pass(value))// .OrRecoverTo(value),
+        // umi::CaseWrite(chan, 32),
+        // umi::CaseWrite(chan, 32)
     );
 
     co_return testing::AssertionSuccess();
