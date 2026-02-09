@@ -1,6 +1,7 @@
 #pragma once
 
-#include "umi/sync/internal/wait_slots.hpp"
+#include <memory>
+#include <optional>
 #include <atomic>
 #include <cstdint>
 #include <limits>
@@ -9,33 +10,86 @@
 #include <umi/runtime/scheduler.hpp>
 #include <umi/runtime/co_handle.hpp>
 
+#include <umi/safety/expect.hpp>
+
 #include <umi/sync/chan.hpp>
 #include <umi/sync/internal/fast_rand.hpp>
-
-#include <umi/safety/expect.hpp>
+#include <umi/sync/internal/wait_slots.hpp>
 
 namespace umi {
 
-struct [[nodiscard("missed selection result")]] SelectionResult {
-public:
-
-    explicit SelectionResult(ssize_t winner)
-        : winner_index(winner)
-    {}
-
-    operator std::size_t() {
-        return winner_index;
-    }
-
-    bool OpDone() {
-        return true;
-    }
-
-
-private:
-    ssize_t winner_index;
-
+struct AllocationHeader {
+    bool is_heap;
 };
+
+// Only SelectAwaiter can construct this, prohibiting free functions
+class SelectionSecret {
+    friend class SelectAwaiter;
+    SelectionSecret() = default;
+};
+
+class CaseBody {
+public:
+    struct promise_type;
+    using handle_t = std::coroutine_handle<promise_type>;
+
+    struct promise_type {
+        std::coroutine_handle<> continuation;
+
+        CaseBody get_return_object() {
+            return {handle_t::from_promise(*this)};
+        }
+
+        std::suspend_always initial_suspend() noexcept { return {}; }
+
+        // Symmetric Transfer back to the Select caller
+        struct final_awaiter {
+            bool await_ready() noexcept { return false; }
+            std::coroutine_handle<> await_suspend(handle_t h) noexcept {
+                return h.promise().continuation;
+            }
+            void await_resume() noexcept {}
+        };
+        final_awaiter final_suspend() noexcept { return {}; }
+
+        // --- THE ALLOCATION LOGIC ---
+
+        static void* operator new(std::size_t size, std::byte* buffer, std::size_t buffer_size, SelectionSecret, bool) {
+            std::size_t total_required = size + sizeof(AllocationHeader);
+
+            if (total_required <= buffer_size) {
+                // STACK/ARENA PATH
+                auto* header = reinterpret_cast<AllocationHeader*>(buffer);
+                header->is_heap = false;
+                return buffer + sizeof(AllocationHeader);
+            }
+
+            // HEAP FALLBACK PATH
+            void* raw = ::operator new(total_required);
+            auto* header = static_cast<AllocationHeader*>(raw);
+            header->is_heap = true;
+            return static_cast<std::byte*>(raw) + sizeof(AllocationHeader);
+        }
+
+        static void operator delete(void* ptr, std::size_t size) {
+            auto* header = reinterpret_cast<AllocationHeader*>(
+                static_cast<std::byte*>(ptr) - sizeof(AllocationHeader)
+            );
+
+            if (header->is_heap) {
+                ::operator delete(header);
+            }
+            // If is_heap is false, we do nothing. The Select's buffer
+            // will be cleaned up when the SelectAwaiter is destroyed.
+        }
+
+        void unhandled_exception() { std::terminate(); }
+        void return_void() {}
+    };
+
+    handle_t handle;
+};
+
 
 namespace internal {
 
@@ -63,8 +117,8 @@ public:
         chan->Unlock();
     }
 
-    Expect<void, ChanError> Try() {
-        Expect<T, ChanError> val = chan->TryRead();
+    Expect<void, ChanError> UnsafeTry() {
+        Expect<T, ChanError> val = chan->UnsafeTryRead();
         if (val.Failed()) {
             return ownership::Invade(val).PropagateFailure();
         }
@@ -112,13 +166,13 @@ public:
     }
 
     // Should be used only while initiating Selection
-    // WriteOp&& OrRecoverTo(T& recover_ref) && {
-    //     recover_dst = &recover_ref;
-    //     return *this;
-    // }
+    WriteOp&& OrRecoverTo(T& recover_ref) const&& {
+        recover_dst = &recover_ref;
+        return ownership::Pass(*this);
+    }
 
-    Expect<void, ChanError> Try() {
-        Expect<void, Ownership<T, ChanError>> res = chan->TryWrite(ownership::Pass(data));
+    Expect<void, ChanError> UnsafeTry() {
+        Expect<void, Ownership<T, ChanError>> res = chan->UnsafeTryWrite(ownership::Pass(data));
 
         if (res.Failed()) {
             return RecoverAndPropagateReason(res, data);
@@ -131,10 +185,19 @@ public:
         return false;
     }
 
+    void Recover() {
+        if (!recover_dst) {
+            return;
+        }
+
+        std::destroy_at(recover_dst);
+        std::construct_at(recover_dst, ownership::Pass(data));
+    }
+
 public:
     ChanStatePtr<T> chan;
     T data;
-    T* recover_dst;
+    T* recover_dst = nullptr;
 };
 
 
@@ -177,32 +240,41 @@ public:
 
         for (OpIndexType i : poll_order) {
             ApplyAt(i, [this, i] (auto& op) mutable {
+                // Skip processing if channel is closed
                 if (chan_closed != kNotClosed || selected) {
                     return;
                 }
-                Expect<void, ChanError> err = op.Try();
+
+                // Operation called unsafe because it doesn't lock mutex internally
+                // We are using unsafe version because we already locked it
+                Expect<void, ChanError> err = op.UnsafeTry();
                 if (err.Succeed()) {
                     selected = true;
                     return;
                 }
 
+                // If the channel is closed we shell refuse futher processing
                 if (err.GetFailure() == ChanError::kChannelClosed) {
                     chan_closed = i;
                 }
             });
         }
 
+        // If we found closed channel we can't park in every channel
+        // return !need_parking to cause immidiate resume of caller coroutine
         if (chan_closed != kNotClosed) {
             return !need_parking;
         }
 
 
+        // Initialize wait_pool, it will be used for parking in channels
         for (ssize_t i = 0; i < wait_pool.size(); i++) {
             wait_pool[i].caller = caller;
             wait_pool[i].select_winner = &winner;
             wait_pool[i].curr_index = i;
         }
 
+        // Parking on channels
         for (OpIndexType i : poll_order) {
             ApplyAt(i, [this, i] (auto& op) {
                 WaitQueue* park_to = nullptr;
@@ -233,19 +305,21 @@ public:
             }
         };
 
-//         umi::SelectionResult winner;
-//         ApplyAt(winner.load(std::memory_order::acquire), [this] (auto& op) {
-//             Expect<void, ChanError> res = op.Try();
-//             if (res.Succeed()) {
-//                 return;
-//             }
-//             if (res.GetFailure() == ChanError::kChannelClosed) {
-//                 return;
-//             } else {
-//                 /// ???? what to do there ????
-//             }
-//         });
-//         return {};
+        SelectionResult wn(winner.load(std::memory_order::acquire));
+        ApplyAt(wn, [this, &wn] (auto& op) {
+            Expect<void, ChanError> res = op.Try();
+            if (res.Succeed()) {
+                return;
+            }
+            if (res.GetFailure() == ChanError::kChannelClosed) {
+                wn.SetDecision(SelectionResult::kChanClosed);
+            } else {
+                wn.SetDecision(SelectionResult::kNeedRetry);
+            }
+        });
+
+        return wn;
+
     }
 
 private:
@@ -347,13 +421,12 @@ inline internal::ReadOp<std::decay_t<T>> CaseRead(RWChan<T> wchan) {
 }
 
 template<internal::ChanOp... ChanCalls>
-inline Co<SelectionResult> Select(ChanCalls&&... c) {
+inline Co<void> Select(ChanCalls&&... c) {
     static_assert(sizeof...(ChanCalls) > 0, "You implemented deadlock, please consider another options");
     internal::SelectAwaiter<std::decay_t<ChanCalls>...> selection_awaiter(std::forward<ChanCalls>(c)...);
 
-
     while(true) {
-        SelctionResult res = co_await selection_awaiter;
+        SelectionResult res = co_await selection_awaiter;
         co_return res;
     }
 }

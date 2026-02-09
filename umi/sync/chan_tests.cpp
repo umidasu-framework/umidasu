@@ -1,17 +1,17 @@
-#include "umi/sync/select.hpp"
 #include <gtest/gtest.h>
 #include <thread>
+
 #include <umi/sync/wait_group.hpp>
 #include <umi/runtime/scheduler.hpp>
 #include <umi/sync/launch.hpp>
 #include <umi/sync/chan.hpp>
+#include <umi/sync/select.hpp>
 
 class GlobalEnv : public ::testing::Environment {
 public:
     void SetUp() override {}
 
-public:
-    umi::Scheduler sched;
+public: umi::Scheduler sched;
 };
 
 GlobalEnv* global_env = nullptr;
@@ -50,6 +50,10 @@ umi::Co<void> Consumer(umi::WaitGroup& wg, umi::RChan<int> in_chan, int& accumul
     co_return;
 }
 
+
+umi::Co<void> Some() {}
+
+
 CoAssert BasicChanUsageTest() {
     static constexpr std::size_t kMaxIterations = 100;
 
@@ -75,10 +79,18 @@ CoAssert BasicChanUsageTest() {
     }
 
     int value = 123;
-    umi::SelectionResult selected = co_await umi::Select(
-        umi::CaseWrite(chan, umi::ownership::Pass(value))// .OrRecoverTo(value),
-        // umi::CaseWrite(chan, 32),
-        // umi::CaseWrite(chan, 32)
+    co_await umi::Select(
+      umi::CaseWrite(chan, umi::ownership::Pass(value), [](bool closed) -> umi::CaseBody {
+
+      }),
+      umi::CaseRead(chan2, [](umi::ReadingResult<int> reading_res) -> umi::CaseBody {
+        if (reading_res.ChanClosed()) {
+          co_return;
+        }
+
+
+        co_return;
+      })
     );
 
     co_return testing::AssertionSuccess();

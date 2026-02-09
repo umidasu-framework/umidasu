@@ -75,7 +75,10 @@ public:
         }
 
         std::unique_lock _(mutex);
+        return UnsafeTryWrite(ownership::Pass(v));
+    }
 
+    Expect<void, Ownership<T, ChanError>> UnsafeTryWrite(T&& v) {
         if (IsClosed()) {
             return OwnershipWithFailure(ownership::Pass(v), ChanError::kChannelClosed);
         }
@@ -141,16 +144,18 @@ public:
         if (IsClosed()) {
             return Failure(ChanError::kChannelClosed);
         }
-
         std::unique_lock _(mutex);
+        return UnsafeTryRead();
+    }
 
+    Expect<T, ChanError> UnsafeTryRead() {
         if (IsClosed()) {
             return Failure(ChanError::kChannelClosed);
         }
 
         if (auto op = data.Read(); op.Succeed()) {
             umi::Defer _{[this] {WakeUpWriter();}};
-            return Ok(ownership::Invade(op).Value());
+            return ownership::Invade(op).PropagateValue();
         }
 
         return Failure(ChanError::kChannelEmpty);
