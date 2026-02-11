@@ -1,11 +1,13 @@
 #pragma once
 
+#include <coroutine>
+#include <cstddef>
 #include <memory>
-#include <optional>
 #include <atomic>
 #include <cstdint>
 #include <limits>
 #include <tuple>
+#include <functional>
 
 #include <umi/runtime/scheduler.hpp>
 #include <umi/runtime/co_handle.hpp>
@@ -18,78 +20,7 @@
 
 namespace umi {
 
-struct AllocationHeader {
-    bool is_heap;
-};
-
-// Only SelectAwaiter can construct this, prohibiting free functions
-class SelectionSecret {
-    friend class SelectAwaiter;
-    SelectionSecret() = default;
-};
-
-class CaseBody {
-public:
-    struct promise_type;
-    using handle_t = std::coroutine_handle<promise_type>;
-
-    struct promise_type {
-        std::coroutine_handle<> continuation;
-
-        CaseBody get_return_object() {
-            return {handle_t::from_promise(*this)};
-        }
-
-        std::suspend_always initial_suspend() noexcept { return {}; }
-
-        // Symmetric Transfer back to the Select caller
-        struct final_awaiter {
-            bool await_ready() noexcept { return false; }
-            std::coroutine_handle<> await_suspend(handle_t h) noexcept {
-                return h.promise().continuation;
-            }
-            void await_resume() noexcept {}
-        };
-        final_awaiter final_suspend() noexcept { return {}; }
-
-        // --- THE ALLOCATION LOGIC ---
-
-        static void* operator new(std::size_t size, std::byte* buffer, std::size_t buffer_size, SelectionSecret, bool) {
-            std::size_t total_required = size + sizeof(AllocationHeader);
-
-            if (total_required <= buffer_size) {
-                // STACK/ARENA PATH
-                auto* header = reinterpret_cast<AllocationHeader*>(buffer);
-                header->is_heap = false;
-                return buffer + sizeof(AllocationHeader);
-            }
-
-            // HEAP FALLBACK PATH
-            void* raw = ::operator new(total_required);
-            auto* header = static_cast<AllocationHeader*>(raw);
-            header->is_heap = true;
-            return static_cast<std::byte*>(raw) + sizeof(AllocationHeader);
-        }
-
-        static void operator delete(void* ptr, std::size_t size) {
-            auto* header = reinterpret_cast<AllocationHeader*>(
-                static_cast<std::byte*>(ptr) - sizeof(AllocationHeader)
-            );
-
-            if (header->is_heap) {
-                ::operator delete(header);
-            }
-            // If is_heap is false, we do nothing. The Select's buffer
-            // will be cleaned up when the SelectAwaiter is destroyed.
-        }
-
-        void unhandled_exception() { std::terminate(); }
-        void return_void() {}
-    };
-
-    handle_t handle;
-};
-
+class CaseBody;
 
 namespace internal {
 
@@ -100,6 +31,170 @@ concept ChanOp = requires (T op) {
     { op.UnlockChanMutex() } -> std::same_as<void>;
     { op.IsReadOp() } -> std::same_as<bool>;
 };
+
+template<std::size_t kInlineBufferSize, ChanOp... ChanCalls>
+class SelectAwaiter;
+
+} // namespace internal
+
+template<internal::ChanOp... ChanCalls>
+inline Co<void> Select(ChanCalls&&... c);
+
+struct [[nodiscard("Definitely an abuse, SelectionResult should not be used as standalone value")]]
+SelectionResult final {
+public:
+
+    template<std::size_t kInlineBufferSize, internal::ChanOp... ChanCalls>
+    friend class internal::SelectAwaiter;
+
+    template<internal::ChanOp... ChanCalls>
+    friend Co<void> Select(ChanCalls&&... c);
+public:
+
+    SelectionResult()
+        : buffer_ptr(nullptr)
+        , readed_value_ptr(nullptr)
+        , buffer_capacity(0)
+        , winner_idx(-1)
+        , repeat_select(false)
+        , winner_closed(false)
+    {}
+
+    SelectionResult(const SelectionResult&) = delete;
+    SelectionResult& operator=(const SelectionResult&) = delete;
+
+    SelectionResult(SelectionResult&& other) noexcept
+        : buffer_ptr(std::exchange(other.buffer_ptr, nullptr))
+        , readed_value_ptr(std::exchange(other.readed_value_ptr, nullptr))
+        , buffer_capacity(std::exchange(other.buffer_capacity, 0))
+        , winner_idx(std::exchange(other.winner_idx, -1))
+        , repeat_select(std::exchange(other.repeat_select, false))
+        , winner_closed(std::exchange(other.winner_closed, false))
+    {}
+
+    SelectionResult& operator=(SelectionResult&& other) noexcept {
+        if (&other != this) {
+            buffer_ptr = std::exchange(other.buffer_ptr, nullptr);
+            readed_value_ptr = std::exchange(other.readed_value_ptr, nullptr);
+            buffer_capacity = std::exchange(other.buffer_capacity, 0);
+            winner_idx = std::exchange(other.winner_idx, -1);
+            repeat_select = std::exchange(other.repeat_select, false);
+            winner_closed = std::exchange(other.winner_closed, false);
+        }
+        return *this;
+    }
+
+    ~SelectionResult() {}
+
+
+    friend class CaseBody;
+
+    bool ChanClosed() const {
+        return false;
+    }
+
+    template<typename T>
+    T& As() & {
+        return *reinterpret_cast<T*>(readed_value_ptr);
+    }
+
+    template<typename T>
+    T&& As() && {
+        return ownership::Pass(*reinterpret_cast<T*>(readed_value_ptr));
+    }
+
+private:
+
+    struct AllocationHeader {
+        std::size_t size;
+        bool on_heap;
+    };
+
+
+    bool SpuriousWakeUp() const {
+        return repeat_select;
+    }
+
+private:
+    std::byte* buffer_ptr = nullptr; // Pointer to umi::SelectAwaiter stack-storage
+                                     // Used indirectly in CaseBody::new
+
+    void* readed_value_ptr = nullptr; // Basically is safe to store such pointer
+                                      // because umi::Select must not be done until
+                                      // user callback is finished
+    std::size_t buffer_capacity = 0;
+    std::size_t winner_idx = 0;
+
+    bool repeat_select = false;
+    bool winner_closed = false;
+};
+
+class CaseBody final {
+public:
+
+    struct promise_type;
+
+public:
+    std::coroutine_handle<promise_type>  handle;
+};
+
+struct CaseBody::promise_type {
+    std::coroutine_handle<> continuation;
+
+    CaseBody get_return_object() {
+        return {std::coroutine_handle<promise_type>::from_promise(*this)};
+    }
+
+    std::suspend_always initial_suspend() noexcept {
+        return {};
+    }
+
+    std::suspend_never final_suspend() noexcept { return {}; }
+
+
+    // TODO: CHECK
+    static void* operator new(std::size_t size, SelectionResult& ctx) noexcept {
+        const std::size_t total_required = size + sizeof(SelectionResult::AllocationHeader);
+
+        void* ptr = ctx.buffer_ptr;
+        std::size_t space = ctx.buffer_capacity;
+
+        if (ptr && std::align(alignof(SelectionResult::AllocationHeader),
+                              sizeof(SelectionResult::AllocationHeader), ptr, space)) {
+
+            if (space >= total_required) {
+                auto* header = new (ptr) SelectionResult::AllocationHeader{size, false};
+                return static_cast<std::byte*>(ptr) + sizeof(SelectionResult::AllocationHeader);
+            }
+        }
+
+        void* raw = ::operator new(total_required);
+        auto* header = new (raw) SelectionResult::AllocationHeader{size, true};
+
+        return static_cast<std::byte*>(raw) + sizeof(SelectionResult::AllocationHeader);
+    }
+
+    // TODO: CHECK
+    static void operator delete(void* ptr, std::size_t size) {
+        auto* header = reinterpret_cast<SelectionResult::AllocationHeader*>(
+            static_cast<std::byte*>(ptr) - sizeof(SelectionResult::AllocationHeader)
+        );
+
+        if (header->on_heap) {
+            ::operator delete(header);
+        } else {
+            header->~AllocationHeader();
+        }
+    }
+
+    void unhandled_exception() { std::terminate(); }
+
+    void return_void() {}
+};
+
+namespace internal {
+
+using CaseBodyCoro = std::function<CaseBody(SelectionResult&)>;
 
 template<typename T>
 struct ReadOp final {
@@ -122,29 +217,26 @@ public:
         if (val.Failed()) {
             return ownership::Invade(val).PropagateFailure();
         }
-
-        T* construct_location = nullptr;
-        if (read_local) {
-            construct_location = local;
-        } else {
-            construct_location = remote;
-        }
-
-        std::construct_at(construct_location, ownership::Pass(val).Value());
+        readed = true;
+        std::construct_at(readed_value, ownership::Pass(val).Value());
         return Ok();
     }
 
-    bool IsReadOp() const noexcept {
+    consteval bool IsReadOp() const noexcept {
         return true;
     }
+
+    CaseBody operator()(SelectionResult& res) {
+        return  callback(res);
+    }
+
+    void Recover() {}
+
 public:
     ChanStatePtr<T> chan;
-    union {
-        alignas(T) std::byte local[sizeof(T)]; // readed value should be returned as selected
-        T* remote;                             // otherwise it should be written to provided address
-    };
-
-    [[no_unique_address]] bool read_local;
+    alignas(T) std::byte readed_value[sizeof(T)];
+    CaseBodyCoro callback;
+    bool readed = false;
 };
 
 
@@ -166,8 +258,8 @@ public:
     }
 
     // Should be used only while initiating Selection
-    WriteOp&& OrRecoverTo(T& recover_ref) const&& {
-        recover_dst = &recover_ref;
+    WriteOp&& OrRecoverValueTo(T* recover_ref) && {
+        recover_dst = recover_ref;
         return ownership::Pass(*this);
     }
 
@@ -181,7 +273,7 @@ public:
         return Ok();
     }
 
-    bool IsReadOp() const noexcept {
+    consteval bool IsReadOp() const noexcept {
         return false;
     }
 
@@ -194,14 +286,19 @@ public:
         std::construct_at(recover_dst, ownership::Pass(data));
     }
 
+    CaseBody operator()(SelectionResult& res) {
+        return  callback(res);
+    }
+
 public:
     ChanStatePtr<T> chan;
     T data;
     T* recover_dst = nullptr;
+    CaseBodyCoro callback;
 };
 
 
-template<ChanOp... ChanCalls>
+template<std::size_t kInlineBufferSize = 512, ChanOp... ChanCalls>
 class SelectAwaiter final {
 public:
     using OpIndexType = std::uint16_t;
@@ -291,7 +388,7 @@ public:
         return need_parking;
     }
 
-    [[nodiscard]] SelectionResult await_resume() {
+    SelectionResult await_resume() {
         for (OpIndexType i = 0; i < last_index_to_lock; i++) {
             ApplyAt(i, [](auto& op){ op.LockChanMutex(); });
         }
@@ -305,21 +402,45 @@ public:
             }
         };
 
-        SelectionResult wn(winner.load(std::memory_order::acquire));
-        ApplyAt(wn, [this, &wn] (auto& op) {
-            Expect<void, ChanError> res = op.Try();
-            if (res.Succeed()) {
+        SelectionResult result;
+        result.buffer_ptr = buffer;
+        result.buffer_capacity = kInlineBufferSize;
+
+        std::size_t winner_idx = winner.load(std::memory_order::seq_cst);
+
+        ApplyAt(winner_idx, [&result] (auto& op) {
+            Expect<void, ChanError> status = op.UnsafeTry();
+            if (status.Succeed()) {
+                if (op.IsReadOp()) {
+                    result.readed_value_ptr = reinterpret_cast<void*>(op.readed_value);
+                }
                 return;
             }
-            if (res.GetFailure() == ChanError::kChannelClosed) {
-                wn.SetDecision(SelectionResult::kChanClosed);
-            } else {
-                wn.SetDecision(SelectionResult::kNeedRetry);
+
+            op.Recover();
+
+            ChanError ce = status.GetFailure();
+            if (ce == ChanError::kChannelClosed) {
+                result.winner_closed = true;
+                return;
             }
+
+            result.repeat_select = true;
         });
 
-        return wn;
 
+        // Recover user data when it's necessery
+        for (OpIndexType i : poll_order) {
+            if (i == winner) {
+                continue;
+            }
+
+            ApplyAt(i, [](auto& op) {
+                op.Recover();
+            });
+        }
+
+        return result;
     }
 
 private:
@@ -358,7 +479,7 @@ private:
         // so same address may be used twice, it is dangerous because in ChanState operates
         // with non-recursive mutexes. Repeated lock will cause deadlock
         auto it = std::unique(lock_order.begin(), lock_order.end(), address_eq);
-        last_index_to_lock = it.base() - lock_order.begin();
+        last_index_to_lock = std::distance(lock_order.begin(), it);
 
         // Construct poll order
         internal::FastRand rand_gen;
@@ -396,39 +517,49 @@ private:
     OpIndexType last_index_to_lock = -1;
     OpIndexType chan_closed = -1;
     bool selected = false;
+    alignas(std::max_align_t) std::byte buffer[kInlineBufferSize];
 };
 
 } // namespace internal
 
-template<typename T>
-inline internal::WriteOp<std::decay_t<T>> CaseWrite(WChan<T> wchan, T&& data) {
+template<typename T, typename Fn>
+inline internal::WriteOp<std::decay_t<T>> CaseWrite(WChan<T> wchan, T&& data, Fn&& fn) {
     return internal::WriteOp<std::decay_t<T>>{wchan.GetLowestLayer(), std::forward<T>(data) };
 }
 
-template<typename T>
-inline internal::WriteOp<std::decay_t<T>> CaseWrite(RWChan<T> wchan, T&& data) {
+template<typename T, typename Fn>
+inline internal::WriteOp<std::decay_t<T>> CaseWrite(RWChan<T> wchan, T&& data, Fn&& fn) {
     return internal::WriteOp<std::decay_t<T>>{wchan.GetLowestLayer(), std::forward<T>(data) };
 }
 
-template<typename T>
-inline internal::ReadOp<std::decay_t<T>> CaseRead(RChan<T> rchan) {
-    return internal::ReadOp<T>{};
+template<typename T, typename Fn>
+inline internal::ReadOp<std::decay_t<T>> CaseRead(RChan<T> rchan, Fn&& fn) {
+    return internal::ReadOp<T>{rchan.GetLowestLayer()};
 }
 
-template<typename T>
-inline internal::ReadOp<std::decay_t<T>> CaseRead(RWChan<T> wchan) {
-    return internal::ReadOp<std::decay_t<T>>{wchan.GetLowestLayer()};
+template<typename T, typename Fn>
+inline internal::ReadOp<std::decay_t<T>> CaseRead(RWChan<T> chan, Fn&& fn) {
+    return internal::ReadOp<std::decay_t<T>>{chan.GetLowestLayer()};
 }
 
 template<internal::ChanOp... ChanCalls>
 inline Co<void> Select(ChanCalls&&... c) {
     static_assert(sizeof...(ChanCalls) > 0, "You implemented deadlock, please consider another options");
-    internal::SelectAwaiter<std::decay_t<ChanCalls>...> selection_awaiter(std::forward<ChanCalls>(c)...);
+    internal::SelectAwaiter<512, std::decay_t<ChanCalls>...> selection_awaiter(std::forward<ChanCalls>(c)...);
 
-    while(true) {
+    bool spurious_wakeup = false;
+    while (true) {
         SelectionResult res = co_await selection_awaiter;
-        co_return res;
-    }
+        spurious_wakeup = res.SpuriousWakeUp();
+        if (spurious_wakeup) {
+            continue;
+        }
+
+        // TODO: co_await user routine
+    };
+
+
+    co_return;
 }
 
 } // namespace umi

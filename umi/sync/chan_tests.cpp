@@ -51,9 +51,6 @@ umi::Co<void> Consumer(umi::WaitGroup& wg, umi::RChan<int> in_chan, int& accumul
 }
 
 
-umi::Co<void> Some() {}
-
-
 CoAssert BasicChanUsageTest() {
     static constexpr std::size_t kMaxIterations = 100;
 
@@ -80,17 +77,21 @@ CoAssert BasicChanUsageTest() {
 
     int value = 123;
     co_await umi::Select(
-      umi::CaseWrite(chan, umi::ownership::Pass(value), [](bool closed) -> umi::CaseBody {
 
-      }),
-      umi::CaseRead(chan2, [](umi::ReadingResult<int> reading_res) -> umi::CaseBody {
-        if (reading_res.ChanClosed()) {
-          co_return;
+      umi::CaseWrite(chan, 21, [&value](umi::SelectionResult& res) -> umi::CaseBody {
+        if (res.ChanClosed()) {
+            value = 1213;
         }
+        co_return;
+      }).OrRecoverValueTo(&value),
 
-
+      umi::CaseRead(chan, [&value](umi::SelectionResult& res) -> umi::CaseBody {
+        if (!res.ChanClosed()) {
+            value = umi::ownership::Pass(res).As<int>();
+        }
         co_return;
       })
+
     );
 
     co_return testing::AssertionSuccess();
