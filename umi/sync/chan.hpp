@@ -93,6 +93,7 @@ public:
     }
 
     void WakeUpReader() {
+        std::cout << "Reader wake-up" << std::endl;
         if (internal::Empty(&parked_readers)) {
             return;
         }
@@ -117,6 +118,7 @@ public:
     }
 
     void WakeUpWriter() {
+        std::cout << "Writer wake-up" << std::endl;
         if (internal::Empty(&parked_writers)) {
             return;
         }
@@ -210,10 +212,12 @@ public:
     };
 
     [[nodiscard]] ParkingAwaiter ParkWriter() {
+        std::cout << "Return park_awaiter(Writer)" << std::endl;
         return ParkingAwaiter{.parent = this, .reader=false};
     }
 
     [[nodiscard]] ParkingAwaiter ParkReader() {
+        std::cout << "Return park_awaiter(Reader)" << std::endl;
         return ParkingAwaiter{.parent = this, .reader=true};
     }
 

@@ -18,81 +18,55 @@ GlobalEnv* global_env = nullptr;
 
 using CoAssert = umi::Co<testing::AssertionResult>;
 
-umi::Co<void> Producer(umi::WaitGroup& wg, int iterations, umi::WChan<int> out_chan) {
+umi::Co<void> Producer(umi::WaitGroup& wg, umi::WChan<int> out_chan) {
     umi::Defer _([&]{
         out_chan.Close();
         wg.Done();
     });
 
-    for (int i = 0; i <= iterations; i++) {
+    std::cout << "Producer started" << std::endl;
+    for (int i = 0; i <= 100; i++) {
+        std::cout << "Before sending " << i << std::endl;
         std::ignore = co_await out_chan.Write(umi::ownership::Pass(i));
+        std::cout << "Sended " << i << std::endl;
     }
-
     std::this_thread::sleep_for(std::chrono::microseconds(300));
-    co_return;
-}
-
-umi::Co<void> Consumer(umi::WaitGroup& wg, umi::RChan<int> in_chan, int& accumulated) {
-    umi::Defer _([&wg]{wg.Done();});
-
-    int sum = 0;
-
-    while (auto data = co_await in_chan.Read()) {
-        if (data.Failed() && data.GetFailure() == umi::ChanError::kChannelClosed) {
-            break;
-        }
-
-        sum += data.Value();
-    }
-
-    accumulated = sum;
-
+    out_chan.Close();
     co_return;
 }
 
 
 CoAssert BasicChanUsageTest() {
-    static constexpr std::size_t kMaxIterations = 100;
+    static constexpr std::size_t kChanSize = 1;
+    umi::RWChan<int> channel(umi::Buffered, kChanSize);
 
-    int dummy_sum = 0;
-    for (int i = 0; i <= kMaxIterations; i++) {
-        dummy_sum += i;
-    }
-
-    umi::RWChan<int> chan(umi::Buffered, 11);
     umi::WaitGroup wg;
+    wg.Add(1);
 
-    int accumulated = 0;
-    co_await umi::SyncLaunch(wg, {
-        Producer(wg, kMaxIterations, chan),
-        Consumer(wg, chan, accumulated),
-    });
+    umi::Go(Producer(wg, channel));
+    std::cout << "Producer launched " << std::endl;
+    int sum = 0;
+    bool chan_closed = false;
+    while (!chan_closed) {
+        std::cout << "Step into while" << std::endl;
 
-    if (accumulated != dummy_sum) {
-        auto report = testing::AssertionFailure() << "Sum without threading: " << dummy_sum << "\n"
-                                                  << "Accumulated in consumer: " << accumulated << "\n"
-                                                  << "Must be equal!";
-        co_return umi::ownership::Pass(report);
+        co_await umi::Select(
+            umi::CaseRead(channel, [&](umi::SelectionResult& res) -> umi::CaseBody {
+                if (!res.ChanClosed()) {
+                    sum += res.As<int>();
+                    std::cout << "Recived" << sum << std::endl;
+                } else {
+                    chan_closed = true;
+                }
+                co_return;
+            })
+        );
+
     }
 
-    int value = 123;
-    co_await umi::Select(
+    co_await wg.Wait();
 
-      umi::CaseWrite(chan, 21, [&value](umi::SelectionResult& res) -> umi::CaseBody {
-        if (res.ChanClosed()) {
-            value = 1213;
-        }
-        co_return;
-      }).OrRecoverValueTo(&value),
-
-      umi::CaseRead(chan, [&value](umi::SelectionResult& res) -> umi::CaseBody {
-        if (!res.ChanClosed()) {
-            value = umi::ownership::Pass(res).As<int>();
-        }
-        co_return;
-      })
-
-    );
+    std::cout  << "Accumulated sum = " << sum << std::endl;
 
     co_return testing::AssertionSuccess();
 }

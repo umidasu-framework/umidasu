@@ -90,7 +90,7 @@ public:
     friend class CaseBody;
 
     bool ChanClosed() const {
-        return false;
+        return winner_closed;
     }
 
     template<typename T>
@@ -131,66 +131,119 @@ private:
 
 class CaseBody final {
 public:
-
     struct promise_type;
+    using Handle = std::coroutine_handle<promise_type>;
 
-public:
-    std::coroutine_handle<promise_type>  handle;
-};
+    struct promise_type {
+        std::coroutine_handle<> continuation;
 
-struct CaseBody::promise_type {
-    std::coroutine_handle<> continuation;
+        CaseBody get_return_object() {
+            return CaseBody{Handle::from_promise(*this)};
+        }
 
-    CaseBody get_return_object() {
-        return {std::coroutine_handle<promise_type>::from_promise(*this)};
-    }
+        std::suspend_always initial_suspend() noexcept { return {}; }
 
-    std::suspend_always initial_suspend() noexcept {
-        return {};
-    }
+        // Use Symmetric Transfer to return to the Select loop
+        struct final_awaiter {
+            bool await_ready() const noexcept { return false; }
 
-    std::suspend_never final_suspend() noexcept { return {}; }
+            std::coroutine_handle<> await_suspend(Handle h) noexcept {
+                return h.promise().continuation;
+            }
 
+            void await_resume() noexcept {}
+        };
 
-    // TODO: CHECK
-    static void* operator new(std::size_t size, SelectionResult& ctx) noexcept {
-        const std::size_t total_required = size + sizeof(SelectionResult::AllocationHeader);
+        final_awaiter final_suspend() noexcept { return {}; }
 
-        void* ptr = ctx.buffer_ptr;
-        std::size_t space = ctx.buffer_capacity;
+        // --- Custom Allocation Logic ---
+        static void* operator new(std::size_t size, SelectionResult& ctx) noexcept {
+            const std::size_t header_size = sizeof(SelectionResult::AllocationHeader);
+            const std::size_t total_required = size + header_size;
 
-        if (ptr && std::align(alignof(SelectionResult::AllocationHeader),
-                              sizeof(SelectionResult::AllocationHeader), ptr, space)) {
+            void* ptr = ctx.buffer_ptr;
+            std::size_t space = ctx.buffer_capacity;
 
-            if (space >= total_required) {
-                auto* header = new (ptr) SelectionResult::AllocationHeader{size, false};
-                return static_cast<std::byte*>(ptr) + sizeof(SelectionResult::AllocationHeader);
+            // Attempt to align and fit into the stack-allocated buffer from SelectAwaiter
+            if (ptr && std::align(alignof(std::max_align_t), total_required, ptr, space)) {
+                auto* header = static_cast<SelectionResult::AllocationHeader*>(ptr);
+                header->size = size;
+                header->on_heap = false;
+
+                return static_cast<std::byte*>(ptr) + header_size;
+            }
+
+            // Fallback to heap if buffer is too small or missing
+            void* raw = ::operator new(total_required);
+            auto* header = static_cast<SelectionResult::AllocationHeader*>(raw);
+            header->size = size;
+            header->on_heap = true;
+
+            return static_cast<std::byte*>(raw) + header_size;
+        }
+
+        static void operator delete(void* ptr) noexcept {
+            auto* header = reinterpret_cast<SelectionResult::AllocationHeader*>(
+                static_cast<std::byte*>(ptr) - sizeof(SelectionResult::AllocationHeader)
+            );
+
+            if (header->on_heap) {
+                ::operator delete(header);
             }
         }
 
-        void* raw = ::operator new(total_required);
-        auto* header = new (raw) SelectionResult::AllocationHeader{size, true};
+        void unhandled_exception() { std::terminate(); }
+        void return_void() {}
+    };
 
-        return static_cast<std::byte*>(raw) + sizeof(SelectionResult::AllocationHeader);
+    // Awaiter for Symmetric Transfer
+    // This allows the Select function to co_await the user logic
+    // without hitting the scheduler.
+    struct CaseAwaiter {
+        Handle h;
+
+        bool await_ready() const noexcept { return false; }
+
+        std::coroutine_handle<> await_suspend(std::coroutine_handle<> caller) noexcept {
+            // Save the Select coroutine as the continuation
+            h.promise().continuation = caller;
+            // Transfer execution directly to the user's branch
+            return h;
+        }
+
+        void await_resume() noexcept {}
+    };
+
+    CaseAwaiter operator co_await() noexcept {
+        return CaseAwaiter{handle};
     }
 
-    // TODO: CHECK
-    static void operator delete(void* ptr, std::size_t size) {
-        auto* header = reinterpret_cast<SelectionResult::AllocationHeader*>(
-            static_cast<std::byte*>(ptr) - sizeof(SelectionResult::AllocationHeader)
-        );
-
-        if (header->on_heap) {
-            ::operator delete(header);
-        } else {
-            header->~AllocationHeader();
+    // 2. Lifecycle Management
+    CaseBody(Handle h) : handle(h) {}
+    ~CaseBody() {
+        if (handle) {
+            handle.destroy();
         }
     }
 
-    void unhandled_exception() { std::terminate(); }
+    // Move-only semantics to ensure handle is destroyed exactly once
+    CaseBody(const CaseBody&) = delete;
+    CaseBody& operator=(const CaseBody&) = delete;
 
-    void return_void() {}
+    CaseBody(CaseBody&& other) noexcept
+        : handle(std::exchange(other.handle, nullptr)) {}
+
+    CaseBody& operator=(CaseBody&& other) noexcept {
+        if (this != &other) {
+            if (handle) handle.destroy();
+            handle = std::exchange(other.handle, nullptr);
+        }
+        return *this;
+    }
+
+    Handle handle;
 };
+
 
 namespace internal {
 
@@ -218,11 +271,11 @@ public:
             return ownership::Invade(val).PropagateFailure();
         }
         readed = true;
-        std::construct_at(readed_value, ownership::Pass(val).Value());
+        std::construct_at(reinterpret_cast<T*>(readed_value), ownership::Pass(val).Value());
         return Ok();
     }
 
-    consteval bool IsReadOp() const noexcept {
+    constexpr bool IsReadOp() const noexcept {
         return true;
     }
 
@@ -273,7 +326,7 @@ public:
         return Ok();
     }
 
-    consteval bool IsReadOp() const noexcept {
+    constexpr bool IsReadOp() const noexcept {
         return false;
     }
 
@@ -301,7 +354,7 @@ public:
 template<std::size_t kInlineBufferSize = 512, ChanOp... ChanCalls>
 class SelectAwaiter final {
 public:
-    using OpIndexType = std::uint16_t;
+    using OpIndexType = ssize_t;
     static constexpr std::size_t kOpCount = sizeof...(ChanCalls);
     static constexpr OpIndexType kNotClosed = -1;
 
@@ -320,6 +373,8 @@ public:
     bool await_suspend(CoHandle caller) noexcept {
         constexpr bool need_parking = true;
 
+        std::cout << "Await suspend" << std::endl;
+
         // Traverse through all unique chans using lock order and lock their mutexes
         for (OpIndexType i = 0; i < last_index_to_lock; i++) {
             ApplyAt(i, [](auto& op){ op.LockChanMutex(); });
@@ -336,6 +391,7 @@ public:
 
 
         for (OpIndexType i : poll_order) {
+            std::cout << "Polling " << i << std::endl;
             ApplyAt(i, [this, i] (auto& op) mutable {
                 // Skip processing if channel is closed
                 if (chan_closed != kNotClosed || selected) {
@@ -360,6 +416,7 @@ public:
         // If we found closed channel we can't park in every channel
         // return !need_parking to cause immidiate resume of caller coroutine
         if (chan_closed != kNotClosed) {
+            std::cout << "chan_closed" << chan_closed << std::endl;
             return !need_parking;
         }
 
@@ -380,15 +437,17 @@ public:
                 } else {
                     park_to = &op.chan->parked_writers;
                 }
-
+                std::cout << "Parked" << std::endl;
                 internal::PushBack(park_to, &wait_pool[i]);
             });
         }
 
+        std::cout << "Parking on select " << need_parking << std::endl;
         return need_parking;
     }
 
     SelectionResult await_resume() {
+        std::cout << "Await resume" << std::endl;
         for (OpIndexType i = 0; i < last_index_to_lock; i++) {
             ApplyAt(i, [](auto& op){ op.LockChanMutex(); });
         }
@@ -407,11 +466,12 @@ public:
         result.buffer_capacity = kInlineBufferSize;
 
         std::size_t winner_idx = winner.load(std::memory_order::seq_cst);
+        result.winner_idx = winner_idx;
 
         ApplyAt(winner_idx, [&result] (auto& op) {
             Expect<void, ChanError> status = op.UnsafeTry();
             if (status.Succeed()) {
-                if (op.IsReadOp()) {
+                if constexpr (requires { op.readed_value; }) {
                     result.readed_value_ptr = reinterpret_cast<void*>(op.readed_value);
                 }
                 return;
@@ -442,6 +502,13 @@ public:
 
         return result;
     }
+
+    template<typename R = void, typename Fn>
+    [[nodiscard]] R ApplyAt(std::size_t idx, Fn&& fn) {
+        // We must ensure the index is within bounds before indexing the table
+        return Dispatch<R>(idx, std::forward<Fn>(fn), std::make_index_sequence<kOpCount>{});
+    }
+
 
 private:
 
@@ -486,25 +553,27 @@ private:
         std::shuffle(poll_order.begin(), poll_order.end(), rand_gen);
     }
 
-    template<typename R = void, typename Fn>
-    [[nodiscard]] R ApplyAt(std::size_t idx, Fn&& fn) {
-        return Dispatch<R>(idx, std::forward<Fn>(fn), std::make_index_sequence<kOpCount>{});
-    }
-
     // Ugly asf
     // Constructs jump table to dispatch tuple indexes in runtime
     template<typename R, typename Fn, std::size_t... Is>
     [[nodiscard]] R Dispatch(std::size_t idx, Fn&& fn, std::index_sequence<Is...>) {
+        // Trampoline signature: takes the awaiter instance and the user-provided lambda
         using Trampoline = R (*)(SelectAwaiter*, Fn&&);
+
         static constexpr Trampoline table[] = {
             [](SelectAwaiter* self, Fn&& f) -> R {
+                // Index 'Is' is a compile-time constant here
+                auto& op = std::get<Is>(self->cases);
+
                 if constexpr (std::is_void_v<R>) {
-                    f(std::get<Is>(self->cases));
+                    std::forward<Fn>(f)(op);
                 } else {
-                    return static_cast<R>(f(std::get<Is>(self->cases)));
+                    // This allows us to return the CaseBody created by the op callback
+                    return static_cast<R>(std::forward<Fn>(f)(op));
                 }
             }...
         };
+
         return table[idx](this, std::forward<Fn>(fn));
     }
 
@@ -524,22 +593,36 @@ private:
 
 template<typename T, typename Fn>
 inline internal::WriteOp<std::decay_t<T>> CaseWrite(WChan<T> wchan, T&& data, Fn&& fn) {
-    return internal::WriteOp<std::decay_t<T>>{wchan.GetLowestLayer(), std::forward<T>(data) };
+    return internal::WriteOp<std::decay_t<T>>{
+        .chan = wchan.GetLowestLayer(),
+        .data = std::forward<T>(data),
+        .callback = std::forward<Fn>(fn)
+    };
 }
 
 template<typename T, typename Fn>
 inline internal::WriteOp<std::decay_t<T>> CaseWrite(RWChan<T> wchan, T&& data, Fn&& fn) {
-    return internal::WriteOp<std::decay_t<T>>{wchan.GetLowestLayer(), std::forward<T>(data) };
+    return internal::WriteOp<std::decay_t<T>>{
+        .chan = wchan.GetLowestLayer(),
+        .data = std::forward<T>(data),
+        .callback = std::forward<Fn>(fn)
+    };
 }
 
 template<typename T, typename Fn>
 inline internal::ReadOp<std::decay_t<T>> CaseRead(RChan<T> rchan, Fn&& fn) {
-    return internal::ReadOp<T>{rchan.GetLowestLayer()};
+    return internal::ReadOp<T>{
+        .chan = rchan.GetLowestLayer(),
+        .callback = std::forward<Fn>(fn),
+    };
 }
 
 template<typename T, typename Fn>
-inline internal::ReadOp<std::decay_t<T>> CaseRead(RWChan<T> chan, Fn&& fn) {
-    return internal::ReadOp<std::decay_t<T>>{chan.GetLowestLayer()};
+inline internal::ReadOp<std::decay_t<T>> CaseRead(RWChan<T> rchan, Fn&& fn) {
+    return internal::ReadOp<std::decay_t<T>>{
+        .chan = rchan.GetLowestLayer(),
+        .callback = std::forward<Fn>(fn),
+    };
 }
 
 template<internal::ChanOp... ChanCalls>
@@ -547,15 +630,26 @@ inline Co<void> Select(ChanCalls&&... c) {
     static_assert(sizeof...(ChanCalls) > 0, "You implemented deadlock, please consider another options");
     internal::SelectAwaiter<512, std::decay_t<ChanCalls>...> selection_awaiter(std::forward<ChanCalls>(c)...);
 
+    std::cout << "In Select" << std::endl;
+
     bool spurious_wakeup = false;
     while (true) {
+        std::cout << "In Select while loop" << std::endl;
         SelectionResult res = co_await selection_awaiter;
+        std::cout << "Select woken up" << std::endl;
         spurious_wakeup = res.SpuriousWakeUp();
         if (spurious_wakeup) {
+            std::cout << "Spurious wakeup" << std::endl;
             continue;
         }
 
-        // TODO: co_await user routine
+        CaseBody branch_logic = selection_awaiter.template ApplyAt<CaseBody>(
+            res.winner_idx,
+            [&](auto& op) { return op(res); }
+        );
+
+        co_await branch_logic;
+        break;
     };
 
 
