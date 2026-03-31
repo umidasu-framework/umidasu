@@ -2,3 +2,5 @@ build
 cpm-package-lock.cmake
 .cache
 CPM_modules
+.idea
+cmake-build-debug
