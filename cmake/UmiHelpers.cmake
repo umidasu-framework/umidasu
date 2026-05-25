@@ -196,6 +196,19 @@ function(umi_cpp_test)
     target_compile_options(${_NAME} PRIVATE ${ARGS_COPTS})
     target_link_libraries(${_NAME} PUBLIC ${ARGS_DEPS})
     add_test(NAME ${_NAME} COMMAND ${_NAME})
+
+    if(UMI_WITH_ASAN AND TARGET umi_asan_interface)
+        target_link_libraries(${_NAME} PRIVATE umi_asan_interface)
+    endif()
+
+    if(UMI_WITH_TSAN AND TARGET umi_tsan_interface)
+        target_link_libraries(${_NAME} PRIVATE umi_tsan_interface)
+    endif()
+
+    if(UMI_WITH_UBSAN AND TARGET umi_ubsan_interface)
+        target_link_libraries(${_NAME} PRIVATE umi_ubsan_interface)
+    endif()
+
 endfunction()
 
 # umi_cpp_executable()

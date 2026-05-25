@@ -9,7 +9,31 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 list(APPEND UMI_COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR})
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+
+########################## SANITIZERS SUPPORT ##########################
+option(UMI_WITH_ASAN "Enable AddressSanitizer" OFF)
+option(UMI_WITH_TSAN "Enable ThreadSanitizer" OFF)
+option(UMI_WITH_UBSAN "Enable UndefinedBehaviorSanitizer" OFF)
+
+include(UmiSanitizers)
+
+if(UMI_WITH_ASAN)
+    message(STATUS "Building under ASan")
+    _umi_add_sanitizer_interface(umi_asan_interface address)
+endif()
+
+if(UMI_WITH_TSAN)
+    message(STATUS "Building under TSan")
+    _umi_add_sanitizer_interface(umi_tsan_interface thread)
+endif()
+
+if(UMI_WITH_UBSAN)
+    message(STATUS "Building under UBSan")
+    _umi_add_sanitizer_interface(umi_ubsan_interface undefined)
+endif()
+
 include(UmiHelpers)
+########################################################################
 
 option(UMI_BUILD_TESTS "If ON UMI will build all of umi's own tests" ON)
 option(UMI_BUILD_BENCH "If ON UMI will build all of umi's own benchmarks" ON)
