@@ -18,12 +18,16 @@ public:
 
     ~Co();
 
-    Co(Co&& other) noexcept : handle(std::exchange(other.handle, nullptr)) {
-    }
+    Co(Co&& other) noexcept
+        : handle(std::exchange(other.handle, nullptr))
+    {}
 
     Co& operator=(Co&& other) noexcept {
         if (this != &other) {
-            if (handle) Destroy();        other.handle = nullptr;
+            if (handle) {
+                Destroy();
+            }
+            other.handle = nullptr;
             handle = other.handle;
             other.handle = nullptr;
         }
@@ -33,9 +37,11 @@ public:
     bool await_ready() noexcept;
     void await_suspend(CoHandle c);
     T await_resume();
+
     CoHandle GetHandle() const;
 
 private:
+
     Co(std::coroutine_handle<promise_type> h);
     void Destroy();
     promise_type& GetPromise();
@@ -48,16 +54,20 @@ private:
 template <>
 class Co<void> final {
 public:
+
     class promise_type;
 
     ~Co();
 
-    Co(Co&& other) noexcept : handle(std::exchange(other.handle, nullptr)) {
-    }
+    Co(Co&& other) noexcept
+        : handle(std::exchange(other.handle, nullptr))
+    {}
 
     Co& operator=(Co&& other) noexcept {
         if (this != &other) {
-            if (handle) Destroy();
+            if (handle) {
+                Destroy();
+            }
             handle = other.handle;
             other.handle = nullptr;
         }
@@ -67,6 +77,7 @@ public:
     bool await_ready() noexcept;
     void await_suspend(CoHandle c);
     void await_resume();
+
     CoHandle GetHandle() const;
 
 private:
@@ -101,10 +112,12 @@ private:
 class Co<void>::promise_type {
 public:
     Co<void> get_return_object();
+
     std::suspend_always initial_suspend() noexcept;
     std::suspend_always final_suspend() noexcept;
     void unhandled_exception() noexcept;
     void return_void();
+
     void SetContinuation(CoHandle handle);
 
 private:
@@ -113,8 +126,9 @@ private:
 };
 
 template <typename T>
-Co<T>::Co(std::coroutine_handle<promise_type> h) : handle(h) {
-}
+Co<T>::Co(std::coroutine_handle<promise_type> h)
+    : handle(h)
+{}
 
 template <typename T>
 Co<T>::~Co() {
@@ -159,8 +173,9 @@ typename Co<T>::promise_type& Co<T>::GetPromise() {
     return handle.promise();
 }
 
-inline Co<void>::Co(std::coroutine_handle<promise_type> h) : handle(h) {
-}
+inline Co<void>::Co(std::coroutine_handle<promise_type> h)
+    : handle(h)
+{}
 
 inline Co<void>::~Co() {
     Destroy();
@@ -242,8 +257,8 @@ T&& Co<T>::promise_type::Value() && {
 }
 
 template <typename T>
-void Co<T>::promise_type::SetContinuation(CoHandle handle) {
-    continuation = handle;
+void Co<T>::promise_type::SetContinuation(CoHandle h) {
+    continuation = h;
 }
 
 inline Co<void> Co<void>::promise_type::get_return_object() {
@@ -268,8 +283,8 @@ inline void Co<void>::promise_type::unhandled_exception() noexcept {
 inline void Co<void>::promise_type::return_void() {
 }
 
-inline void Co<void>::promise_type::SetContinuation(CoHandle handle) {
-    continuation = handle;
+inline void Co<void>::promise_type::SetContinuation(CoHandle h) {
+    continuation = h;
 }
 
 template<typename T, typename Err>

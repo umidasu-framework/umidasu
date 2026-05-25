@@ -1,4 +1,5 @@
 build
+build-release
 cpm-package-lock.cmake
 .cache
 CPM_modules
