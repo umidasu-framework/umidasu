@@ -27,8 +27,7 @@ public:
             if (handle) {
                 Destroy();
             }
-            other.handle = nullptr;
-            handle = other.handle;
+            handle = std::exchange(other.handle, nullptr);
             other.handle = nullptr;
         }
         return *this;
@@ -68,7 +67,7 @@ public:
             if (handle) {
                 Destroy();
             }
-            handle = other.handle;
+            handle = std::exchange(other.handle, nullptr);
             other.handle = nullptr;
         }
         return *this;
