@@ -52,6 +52,10 @@ endif()
 include(PrepareDependencies)
 add_subdirectory(umi)
 
+if (${UMI_BUILD_TESTS})
+    add_subdirectory(tests)
+endif()
+
 # TODO: INSTALLING
 if (UMI_ENABLE_INSTALL)
     message(ERROR "CURRENTLY INSTALLATION IS NOT SUPPORTED")
