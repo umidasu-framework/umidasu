@@ -1,4 +1,4 @@
-#include <umi/sync/internal/cheap_rand.hpp>
+#include <umi/runtime/internal/cheap_rand.hpp>
 #include <gtest/gtest.h>
 #include <vector>
 #include <unordered_set>

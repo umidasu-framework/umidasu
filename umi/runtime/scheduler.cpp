@@ -25,8 +25,9 @@ public:
     using WSDeque = internal::WorkStealingQueue<CoHandle>;
 
 public:
-    WorkerThreadState() : is_sleeping(false) {
-    }
+    WorkerThreadState()
+        : is_sleeping(false)
+    {}
 
     void WaitForWork() {
         is_sleeping.store(true, std::memory_order_seq_cst);

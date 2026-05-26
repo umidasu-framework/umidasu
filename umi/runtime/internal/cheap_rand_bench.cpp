@@ -1,5 +1,5 @@
 #include <benchmark/benchmark.h>
-#include <umi/sync/internal/cheap_rand.hpp>
+#include <umi/runtime/internal/cheap_rand.hpp>
 #include <random>
 #include <vector>
 
