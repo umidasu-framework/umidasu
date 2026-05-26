@@ -36,6 +36,7 @@ umi_cpp_library(
     "internal/event_wait.hpp"
     "internal/mpmc_queue.hpp"
     "internal/ws_deque.hpp"
+    "internal/sched_task.hpp"
   SRCS
     "internal/event_wait.cpp"
     "internal/barrier.cpp"

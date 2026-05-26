@@ -17,7 +17,7 @@ inline void Go(Scheduler& sched, const Co<T>& co) {
 template<typename T>
 inline void Go(const Co<T>& co) {
     umi::Scheduler& sched = umi::GetScheduler();
-    sched.Post(co.GetHandle());
+    sched.Post(co.InternalSchedTask());
 }
 
 inline void Go(std::initializer_list<Co<void>> coros) {

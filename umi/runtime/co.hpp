@@ -5,6 +5,7 @@
 #include <new>
 #include <type_traits>
 
+#include <umi/runtime/internal/sched_task.hpp>
 #include <umi/runtime/co_handle.hpp>
 #include <umi/runtime/scheduler.hpp>
 #include <umi/safety/expect.hpp>
@@ -20,6 +21,7 @@ public:
 
     Co(Co&& other) noexcept
         : handle(std::exchange(other.handle, nullptr))
+        , related_task(std::exchange(other.related_task, nullptr))
     {}
 
     Co& operator=(Co&& other) noexcept {
@@ -28,7 +30,7 @@ public:
                 Destroy();
             }
             handle = std::exchange(other.handle, nullptr);
-            other.handle = nullptr;
+            related_task = std::exchange(other.related_task, nullptr);
         }
         return *this;
     }
@@ -39,15 +41,20 @@ public:
 
     CoHandle GetHandle() const;
 
+    internal::SchedTask* InternalSchedTask() const {
+        return related_task;
+    }
+
 private:
 
-    Co(std::coroutine_handle<promise_type> h);
+    Co(std::coroutine_handle<promise_type> h, internal::SchedTask* related_task);
     void Destroy();
     promise_type& GetPromise();
 
 private:
     friend class promise_type;
     std::coroutine_handle<promise_type> handle;
+    mutable internal::SchedTask* related_task;
 };
 
 template <>
@@ -60,6 +67,7 @@ public:
 
     Co(Co&& other) noexcept
         : handle(std::exchange(other.handle, nullptr))
+        , related_task(std::exchange(other.related_task, nullptr))
     {}
 
     Co& operator=(Co&& other) noexcept {
@@ -68,7 +76,7 @@ public:
                 Destroy();
             }
             handle = std::exchange(other.handle, nullptr);
-            other.handle = nullptr;
+            related_task = std::exchange(other.related_task, nullptr);
         }
         return *this;
     }
@@ -79,18 +87,23 @@ public:
 
     CoHandle GetHandle() const;
 
+    internal::SchedTask* InternalSchedTask() const {
+        return related_task;
+    }
+
 private:
-    Co(std::coroutine_handle<promise_type> h);
+    Co(std::coroutine_handle<promise_type> h, internal::SchedTask* sched_task);
     void Destroy();
     promise_type& GetPromise();
 
 private:
     friend class promise_type;
     std::coroutine_handle<promise_type> handle;
+    mutable internal::SchedTask* related_task;
 };
 
 template <typename T>
-class Co<T>::promise_type {
+class Co<T>::promise_type : public internal::SchedTask {
 public:
     Co<T> get_return_object();
     std::suspend_always initial_suspend() noexcept;
@@ -108,7 +121,7 @@ private:
     bool constructed = false;
 };
 
-class Co<void>::promise_type {
+class Co<void>::promise_type : public internal::SchedTask {
 public:
     Co<void> get_return_object();
 
@@ -125,8 +138,9 @@ private:
 };
 
 template <typename T>
-Co<T>::Co(std::coroutine_handle<promise_type> h)
+Co<T>::Co(std::coroutine_handle<promise_type> h, internal::SchedTask* sched_task)
     : handle(h)
+    , related_task(sched_task)
 {}
 
 template <typename T>
@@ -172,8 +186,9 @@ typename Co<T>::promise_type& Co<T>::GetPromise() {
     return handle.promise();
 }
 
-inline Co<void>::Co(std::coroutine_handle<promise_type> h)
+inline Co<void>::Co(std::coroutine_handle<promise_type> h, internal::SchedTask* sched_task)
     : handle(h)
+    , related_task(sched_task)
 {}
 
 inline Co<void>::~Co() {
@@ -212,7 +227,9 @@ inline Co<void>::promise_type& Co<void>::GetPromise() {
 
 template <typename T>
 Co<T> Co<T>::promise_type::get_return_object() {
-    return std::coroutine_handle<promise_type>::from_promise(*this);
+    Init(*this);
+    return Co<T>(std::coroutine_handle<promise_type>::from_promise(*this),
+                 reinterpret_cast<internal::SchedTask*>(this));
 }
 
 template <typename T>
@@ -261,7 +278,9 @@ void Co<T>::promise_type::SetContinuation(CoHandle h) {
 }
 
 inline Co<void> Co<void>::promise_type::get_return_object() {
-    return std::coroutine_handle<promise_type>::from_promise(*this);
+    Init(*this);
+    return Co<void>(std::coroutine_handle<promise_type>::from_promise(*this),
+                    reinterpret_cast<internal::SchedTask*>(this));
 }
 
 inline std::suspend_always Co<void>::promise_type::initial_suspend() noexcept {

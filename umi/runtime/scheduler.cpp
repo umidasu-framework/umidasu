@@ -1,3 +1,4 @@
+#include <umi/runtime/co.hpp>
 #include <algorithm>
 #include <atomic>
 #include <optional>
@@ -5,6 +6,7 @@
 #include <cstdint>
 #include <random>
 
+#include <umi/runtime/internal/sched_task.hpp>
 #include <umi/runtime/internal/barrier.hpp>
 #include <umi/safety/defer.hpp>
 #include <umi/safety/expect.hpp>
@@ -112,6 +114,10 @@ void Scheduler::Post(CoHandle handle) {
     }
 }
 
+void Scheduler::Post(internal::SchedTask* task) {
+    
+}
+
 void Scheduler::RunSchedulingInThisThread(std::uint64_t thread_idx) {
     WorkerThreadState& local_state = thread_states[thread_idx];
     gCurrentScheduler = this;
@@ -122,7 +128,6 @@ void Scheduler::RunSchedulingInThisThread(std::uint64_t thread_idx) {
         gCurrentScheduler = nullptr;
     });
 
-    // TODO: FASTRAND
     std::random_device rd;
     std::mt19937_64 bitgen(rd());
     std::uniform_int_distribution<std::uint64_t> dist(0, WorkersNum() - 1);
@@ -154,6 +159,7 @@ void Scheduler::RunSchedulingInThisThread(std::uint64_t thread_idx) {
                     break;
                 }
             }
+            void* promise_address = ch->address();
             if (!ch->done()) {
                 gCurrentThreadCoro = ch.value();
                 ch->resume();

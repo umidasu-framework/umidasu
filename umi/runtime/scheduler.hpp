@@ -7,6 +7,12 @@
 
 namespace umi {
 
+namespace internal {
+
+struct SchedTask;
+
+} // namespace internal
+
 class Scheduler final {
 public:
     using MPMCQueue = umi::internal::MPMCQueue<CoHandle>;
@@ -21,6 +27,8 @@ public:
 
     void Post(CoHandle handle);
 
+    void Post(internal::SchedTask* sched_task);
+
     ~Scheduler();
 
     inline std::uint64_t WorkersNum() const noexcept {
@@ -28,6 +36,7 @@ public:
     }
 
     bool HasRemainingWork();
+
 private:
     class WorkerThreadState;
 
