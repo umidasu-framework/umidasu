@@ -12,6 +12,7 @@ umi_cpp_library(
   DEPS
     umi::runtime
     umi::internal_cheap_rand
+    umi::internal_sched_task
   PUBLIC
 )
 
@@ -30,6 +31,7 @@ umi_cpp_test(
   SRCS
     "wait_group_tests.cpp"
   DEPS
+    umi::runtime
     GTest::gmock
     GTest::gtest_main
     umi::sync

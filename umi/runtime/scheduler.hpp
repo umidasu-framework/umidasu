@@ -2,6 +2,7 @@
 
 #include <vector>
 #include <thread>
+#include <umi/runtime/internal/sched_task.hpp>
 #include <umi/runtime/co_handle.hpp>
 #include <umi/runtime/internal/mpmc_queue.hpp>
 
@@ -16,6 +17,12 @@ struct SchedTask;
 class Scheduler final {
 public:
     using MPMCQueue = umi::internal::MPMCQueue<CoHandle>;
+    using SchedTask = internal::SchedTask;
+    using TaskQueueHook = internal::TaskQueueHook;
+
+    using TaskQueue = internal::TaskQueue<&SchedTask::global_queue_hook>;
+    using TaskBatch = typename TaskQueue::TaskBatch;
+
 public:
     explicit Scheduler(std::uint64_t hint = std::thread::hardware_concurrency());
 
@@ -46,11 +53,16 @@ private:
 
     void Shutdown();
 
+    TaskBatch PickTaskBatchGlobal();
+
 private:
     std::vector<std::thread> workers;
     std::unique_ptr<WorkerThreadState[]> thread_states;
     MPMCQueue global_queue;
     std::atomic<bool> shutdown_requested;
+
+    TaskQueue gqueue;
+    std::mutex global_queue_mutex;
 };
 
 Scheduler& GetScheduler();

@@ -30,6 +30,22 @@ umi_cpp_executable(
 )
 
 umi_cpp_library(
+  NAME internal_sched_task
+  HDRS
+    "internal/sched_task.hpp"
+)
+
+umi_cpp_test(
+  NAME sched_task_test
+  SRCS
+    "internal/sched_task_tests.cpp"
+  DEPS
+    umi::internal_sched_task
+    GTest::gmock
+    GTest::gtest_main
+)
+
+umi_cpp_library(
   NAME runtime_internals
   HDRS
     "internal/barrier.hpp"
@@ -41,6 +57,8 @@ umi_cpp_library(
     "internal/event_wait.cpp"
     "internal/barrier.cpp"
   DEPS
+    umi::internal_cheap_rand
+    umi::internal_sched_task
 )
 
 umi_cpp_library(
@@ -52,6 +70,7 @@ umi_cpp_library(
   SRCS
     "scheduler.cpp"
   DEPS
+    umi::internal_sched_task
     umi::runtime_internals
     umi::safety
   PUBLIC

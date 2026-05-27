@@ -163,7 +163,8 @@ bool Co<T>::await_ready() noexcept {
 template <typename T>
 void Co<T>::await_suspend(CoHandle c) {
     GetPromise().SetContinuation(c);
-    GetScheduler().Post(handle);
+    // TODO: POST INTO STEALING DEQUE
+    GetScheduler().Post(related_task);
 }
 
 template <typename T>
@@ -207,7 +208,7 @@ inline bool Co<void>::await_ready() noexcept {
 
 inline void Co<void>::await_suspend(CoHandle c) {
     GetPromise().SetContinuation(c);
-    GetScheduler().Post(handle);
+    GetScheduler().Post(related_task);
 }
 
 inline void Co<void>::await_resume() {

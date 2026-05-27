@@ -115,7 +115,14 @@ void Scheduler::Post(CoHandle handle) {
 }
 
 void Scheduler::Post(internal::SchedTask* task) {
-    
+    std::lock_guard  guard{global_queue_mutex};
+    gqueue.PushBack(task);
+}
+
+Scheduler::TaskBatch Scheduler::PickTaskBatchGlobal() {
+    std::unique_lock grd{global_queue_mutex};
+    TaskBatch tb = gqueue.PopBatch();
+    return tb;
 }
 
 void Scheduler::RunSchedulingInThisThread(std::uint64_t thread_idx) {
