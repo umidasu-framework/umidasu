@@ -68,4 +68,10 @@ private:
 Scheduler& GetScheduler();
 CoHandle ThisCoroHandle();
 
+namespace internal {
+
+SchedTask* GetCurrentSchedTask();
+
+} // namespace internal
+
 }  // namespace umi

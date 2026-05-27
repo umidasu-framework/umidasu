@@ -20,6 +20,7 @@ namespace umi {
 thread_local Scheduler* gCurrentScheduler = nullptr;
 thread_local std::optional<std::uint32_t> gCurrThreadIdx = -1;
 thread_local CoHandle gCurrentThreadCoro;
+thread_local internal::SchedTask* gCurrSchedTask = nullptr;
 
 class Scheduler::WorkerThreadState {
 public:
@@ -246,5 +247,13 @@ bool Scheduler::HasRemainingWork() {
 CoHandle ThisCoroHandle() {
     return gCurrentThreadCoro;
 }
+
+namespace internal {
+
+SchedTask* GetCurrentSchedTask() {
+    return gCurrSchedTask;
+}
+
+} // namespace internal
 
 }  // namespace umi
